@@ -50,11 +50,15 @@ the design keeps exactly one write on the fast path: the function
 does not also write a log document or a counter — those would
 double the cost of every signup for data nobody reads in real time.
 
-## Files (commit 1 of 5)
+## Files (commit 2 of 5)
 
 - `main.py` — the HTTP function: validates, writes to Firestore,
   publishes to Pub/Sub, returns 202.
 - `requirements.txt` — functions-framework + Firestore + Pub/Sub.
+- `test_main.py` — 9 tests, no GCP credentials needed: the Google
+  SDKs are stubbed in `sys.modules` before `main` is imported, and
+  the tests use a dict-backed fake Firestore and a fake publisher
+  that records publishes.
 - `README.md` — this file.
 
 ## Run it locally
@@ -73,9 +77,27 @@ Without GCP credentials the Firestore/Pub/Sub calls fail — that is
 expected locally. The validation path (400s) works with no
 credentials at all, and the tests (commit 2) cover it.
 
+## Run the tests
+
+```bash
+cd "00 - CloudFunctions-AsyncUserRegisterApi"
+pip install pytest
+python -m pytest test_main.py -v   # 9 tests, no GCP credentials needed
+```
+
+The tests stub `functions_framework` and `google.cloud` in
+`sys.modules` before importing `main`, so they run with no Google
+libraries installed and no credentials: a dict-backed fake
+Firestore, a fake publisher that records what it was asked to
+publish, and a fake request. They cover the 202 path (one document,
+one publish, event carries only email + name), the 400s (missing
+name, bad email, non-JSON, non-dict), GET → 405, the duplicate
+409, and the retry-after-a-network-cut case (same email twice is
+one user and one event, not two).
+
 ## What I will add next
 
-- Commit 2: tests for validation + the 202 path (with fakes).
+- Commit 2 (done 2026-12-02): tests for validation + the 202 path (with fakes) — 9 tests in `test_main.py`, all passing with no GCP credentials.
 - Commit 3: the Pub/Sub subscriber — welcome email + profile setup.
 - Commit 4: `deploy.sh` + IAM least-privilege notes.
 - Commit 5: cost notes (per-signup write count) + a load-test sketch.
