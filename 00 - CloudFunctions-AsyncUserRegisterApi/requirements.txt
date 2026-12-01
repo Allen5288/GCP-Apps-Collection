@@ -1,0 +1,4 @@
+# AsyncUserRegisterApi on GCP — Cloud Functions (2nd gen), Python 3.12.
+functions-framework==3.8.2
+google-cloud-firestore==2.19.0
+google-cloud-pubsub==2.25.2
