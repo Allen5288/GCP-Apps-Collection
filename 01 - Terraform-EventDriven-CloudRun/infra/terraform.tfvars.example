@@ -1,0 +1,8 @@
+project_id   = "your-gcp-project-id"
+region       = "us-west2"
+environment  = "dev"
+ingest_image = "us-west2-docker.pkg.dev/your-gcp-project-id/apps/event-ingest:latest"
+worker_image = "us-west2-docker.pkg.dev/your-gcp-project-id/apps/event-worker:latest"
+
+# Keep false in production and call ingest with an identity token
+allow_unauthenticated_ingest = false

@@ -1,0 +1,148 @@
+"""Unit tests for ingest and worker Cloud Run services using local fakes."""
+
+import base64
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from google.api_core.exceptions import AlreadyExists
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_module(name: str, file_path: Path):
+    spec = importlib.util.spec_from_file_location(name, file_path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture()
+def ingest_client(monkeypatch):
+    ingest_mod = _load_module("ingest_app", ROOT / "services" / "ingest" / "app.py")
+    monkeypatch.setattr(ingest_mod, "PROJECT_ID", "test-project")
+    monkeypatch.setattr(ingest_mod, "TOPIC_ID", "order-events-dev")
+
+    fake_future = MagicMock()
+    fake_future.result.return_value = "msg-123"
+
+    fake_publisher = MagicMock()
+    fake_publisher.topic_path.return_value = "projects/test-project/topics/order-events-dev"
+    fake_publisher.publish.return_value = fake_future
+
+    monkeypatch.setattr(ingest_mod, "get_publisher", lambda: fake_publisher)
+
+    client = ingest_mod.app.test_client()
+    return client, fake_publisher
+
+
+@pytest.fixture()
+def worker_client(monkeypatch):
+    worker_mod = _load_module("worker_app", ROOT / "services" / "worker" / "app.py")
+
+    store = {}
+
+    class FakeDocRef:
+        def __init__(self, doc_id):
+            self.doc_id = doc_id
+
+        def create(self, data):
+            if self.doc_id in store:
+                raise AlreadyExists("Document already exists")
+            store[self.doc_id] = data
+
+    class FakeCollection:
+        def document(self, doc_id):
+            return FakeDocRef(doc_id)
+
+    class FakeDB:
+        def collection(self, _name):
+            return FakeCollection()
+
+    monkeypatch.setattr(worker_mod, "get_db", lambda: FakeDB())
+
+    client = worker_mod.app.test_client()
+    return client, store
+
+
+def test_ingest_healthz(ingest_client):
+    client, _ = ingest_client
+    resp = client.get("/healthz")
+    assert resp.status_code == 200
+    assert resp.get_json() == {"status": "ok"}
+
+
+def test_ingest_validation_errors(ingest_client):
+    client, fake_publisher = ingest_client
+
+    resp = client.post("/events", data="not-json", content_type="application/json")
+    assert resp.status_code == 400
+
+    resp = client.post("/events", json={"event_type": "", "payload": {}})
+    assert resp.status_code == 400
+
+    resp = client.post("/events", json={"event_type": "order.created", "payload": "bad"})
+    assert resp.status_code == 400
+
+    fake_publisher.publish.assert_not_called()
+
+
+def test_ingest_publishes_and_returns_202(ingest_client):
+    client, fake_publisher = ingest_client
+    resp = client.post(
+        "/events",
+        json={
+            "event_id": "evt-001",
+            "event_type": "order.created",
+            "payload": {"order_id": 42, "total": 19.99},
+        },
+    )
+    assert resp.status_code == 202
+    data = resp.get_json()
+    assert data == {
+        "status": "accepted",
+        "event_id": "evt-001",
+        "message_id": "msg-123",
+    }
+    fake_publisher.publish.assert_called_once()
+
+
+def test_worker_healthz(worker_client):
+    client, _ = worker_client
+    resp = client.get("/healthz")
+    assert resp.status_code == 200
+
+
+def test_worker_rejects_malformed_push(worker_client):
+    client, store = worker_client
+    resp = client.post("/", json={"message": {"data": "not-base64!!!"}})
+    assert resp.status_code == 400
+    assert store == {}
+
+
+def test_worker_idempotent_processing(worker_client):
+    client, store = worker_client
+
+    event = {
+        "event_id": "evt-001",
+        "event_type": "order.created",
+        "payload": {"order_id": 42},
+        "received_at": "2026-12-01T00:00:00+00:00",
+    }
+    encoded = base64.b64encode(json.dumps(event).encode("utf-8")).decode("utf-8")
+    push_body = {"message": {"data": encoded, "messageId": "msg-123"}}
+
+    # First delivery stores the document
+    resp1 = client.post("/", json=push_body)
+    assert resp1.status_code == 204
+    assert "evt-001" in store
+    assert store["evt-001"]["event_type"] == "order.created"
+
+    # Duplicate delivery succeeds with 204 without overwriting
+    resp2 = client.post("/", json=push_body)
+    assert resp2.status_code == 204
+    assert len(store) == 1
