@@ -19,10 +19,13 @@ import types
 import pytest
 
 # --- Stub the Google SDKs before main is imported. -----------------------
-# functions_framework.http is a decorator; the stub passes the
-# function through unchanged.
+# functions_framework.http and .cloud_event are decorators; the stub
+# passes the function through unchanged. Both are needed: main.py
+# uses @functions_framework.cloud_event for the subscriber, so
+# importing main fails without it.
 _functions_framework = types.ModuleType("functions_framework")
 _functions_framework.http = lambda func: func
+_functions_framework.cloud_event = lambda func: func
 sys.modules["functions_framework"] = _functions_framework
 
 # from google.cloud import firestore, pubsub_v1 needs a google
