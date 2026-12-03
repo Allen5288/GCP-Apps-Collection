@@ -1,0 +1,42 @@
+// firestore.rules — who may touch AsyncUserRegisterApi's data, from a
+// client SDK.
+//
+// The rule that matters: the HTTP function and the subscriber run
+// with a service account through the Admin SDK, and the Admin SDK
+// bypasses these rules entirely. So these rules only bind *client*
+// access — a browser or phone talking to Firestore directly — and
+// they can be strict, because no client ever needs to read or write
+// here: every signup goes through POST /register-user, and every
+// welcome is written by send-welcome.
+//
+// users: a client may create a document only when the document id IS
+// the email and the document has exactly the shape the function
+// writes (name, a valid email, status "pending"). No client reads:
+// one user must never be able to read another user's registration.
+// welcomes: no client access at all — the subscriber owns them.
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    match /users/{email} {
+      allow create: if request.resource.data.email == email
+        && request.resource.data.keys().hasOnly(['name', 'email', 'status'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.email is string
+        && request.resource.data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+        && request.resource.data.status == 'pending';
+      allow read, update, delete: if false;
+    }
+
+    match /welcomes/{messageId} {
+      allow read, write: if false;
+    }
+
+    // Default deny: anything not listed above is closed to clients.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
