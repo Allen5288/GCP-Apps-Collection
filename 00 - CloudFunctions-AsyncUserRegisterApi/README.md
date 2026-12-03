@@ -50,7 +50,7 @@ the design keeps exactly one write on the fast path: the function
 does not also write a log document or a counter — those would
 double the cost of every signup for data nobody reads in real time.
 
-## Files (commit 3 of 5)
+## Files (commit 4 of 5)
 
 - `main.py` — the HTTP function (validates, writes to Firestore,
   publishes to Pub/Sub, returns 202) and the Pub/Sub subscriber
@@ -62,6 +62,12 @@ double the cost of every signup for data nobody reads in real time.
   that records publishes.
 - `test_subscriber.py` — 11 tests for the subscriber, same stubbing
   pattern: a fake Firestore and fake Pub/Sub CloudEvents.
+- `deploy.sh` — deploys both functions with gcloud (commit 4).
+  The project comes from `PROJECT_ID`; no real project id or secret
+  is in the script.
+- `firestore.rules` — Firestore security rules (commit 4): a client
+  may create a `users` document only with the exact shape the
+  function writes, and may not read any user's document.
 - `README.md` — this file.
 
 ## Run it locally
@@ -133,9 +139,90 @@ the signup itself still costs 1 write + 1 publish. The total per
 signup is now 3 writes + 1 publish; the fast path is unchanged,
 which is the part the user waits on.
 
+## Deploy (commit 4)
+
+One script deploys both functions — run it from this folder:
+
+```bash
+PROJECT_ID=my-gcp-project ./deploy.sh
+```
+
+It deploys `register-user` (HTTP trigger, public) and
+`send-welcome` (Pub/Sub trigger on the `user-registered` topic),
+both 2nd gen, Python 3.12, in `australia-southeast1` (Sydney)
+unless `REGION` says otherwise. The topic name comes from
+`USER_REGISTERED_TOPIC` (default `user-registered`); create it
+first if it does not exist:
+
+```bash
+gcloud pubsub topics create user-registered --project "$PROJECT_ID"
+```
+
+Before the first deploy, enable the APIs the functions need
+(Cloud Functions, Cloud Run, Firestore, Pub/Sub) and create the
+Firestore database in Native mode — the deploy itself does not do
+that, and the first signup would fail without it. `deploy.sh`
+checks that `gcloud` exists and that `PROJECT_ID` is set, and
+stops (`set -euo pipefail`) instead of deploying half the API.
+It never deploys from a half-finished state: if the HTTP function
+deploys and the subscriber fails, re-run it — both deploys are
+idempotent, so a second run finishes the job instead of
+duplicating anything.
+
+The Firestore rules are deployed separately, with the Firebase
+CLI — gcloud does not deploy rules:
+
+```bash
+firebase deploy --only firestore:rules
+```
+
+## Firestore rules (commit 4)
+
+`firestore.rules` is the client-side boundary: it binds only
+clients talking to Firestore directly (a browser or phone SDK).
+The two functions run with a service account through the Admin
+SDK, which bypasses these rules entirely — so the rules can be
+strict, because no client ever needs to read or write here.
+
+- `users`: a client may create a document only when the document
+  id IS the email and the document has exactly the shape the
+  function writes — `name` (a non-empty string), `email` (a valid
+  email), `status` exactly `"pending"`, and no other fields.
+  No client reads, updates or deletes: one user must never be
+  able to read another user's registration.
+- `welcomes`: no client access at all — the subscriber owns them.
+- Everything else: default deny.
+
+The rules are the second line of defence, not the first: the
+function already validates the same shape (400 on a bad email,
+409 on a duplicate), so a client that ignores the rules still
+cannot register a bad user through the API — the rules exist for
+the client that skips the API entirely.
+
+## IAM — least privilege (commit 4)
+
+The functions run as service accounts, not as the deployer, and
+each account gets only the roles its function needs. Nothing in
+this case gets Owner or Editor — a compromised function should
+not be able to redeploy itself or read the whole project.
+
+| Identity | Roles | Why |
+| --- | --- | --- |
+| `register-user` runtime service account | Firestore User (`roles/datastore.user`), Pub/Sub Publisher (`roles/pubsub.publisher`) | Read one user doc (the duplicate check) + write it, and publish one event. Nothing else. |
+| `send-welcome` runtime service account | Firestore User (`roles/datastore.user`), Pub/Sub Subscriber (`roles/pubsub.subscriber`) | Read/write the user and welcome docs, and receive from the subscription. It never publishes. |
+| Whoever runs `deploy.sh` | Cloud Functions Developer (`roles/cloudfunctions.developer`), Service Account User (`roles/iam.serviceAccountUser`) on the two runtime accounts | Deploy functions and attach the runtime accounts — but not run as them, and not grant roles. |
+
+Two things worth remembering. First, Firestore User is the
+smallest Firestore role that still lets the function read and
+write documents — Viewer would block the write, and Datastore
+Owner would let the function delete the database. Second, IAM
+is the boundary that actually limits the functions, because the
+Admin SDK bypasses the Firestore rules: the rules stop a
+malicious *client*, IAM stops a compromised *function*.
+
 ## What I will add next
 
 - Commit 2 (done 2026-12-02): tests for validation + the 202 path (with fakes) — 9 tests in `test_main.py`, all passing with no GCP credentials.
 - Commit 3 (done 2026-12-03): the Pub/Sub subscriber — `send_welcome` records the welcome in Firestore, idempotent by Pub/Sub message id, and moves the user `pending` → `welcomed`. Tests: 20 (9 existing + 11 new in `test_subscriber.py`).
-- Commit 4: `deploy.sh` + Firestore rules + IAM least-privilege notes.
+- Commit 4 (done 2026-12-04): `deploy.sh` (both functions, project from `PROJECT_ID`, region defaults to Sydney) + `firestore.rules` (create-only with the exact shape, no client reads) + IAM least-privilege notes (runtime accounts: Firestore User + Pub/Sub Publisher/Subscriber; deployer: Functions Developer + Service Account User). Tests: 20/20 still passing, `bash -n deploy.sh` clean.
 - Commit 5: cost notes (per-signup write count) + a load-test sketch.
