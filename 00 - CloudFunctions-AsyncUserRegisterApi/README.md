@@ -50,7 +50,7 @@ the design keeps exactly one write on the fast path: the function
 does not also write a log document or a counter — those would
 double the cost of every signup for data nobody reads in real time.
 
-## Files (commit 4 of 5)
+## Files (commit 5 of 5)
 
 - `main.py` — the HTTP function (validates, writes to Firestore,
   publishes to Pub/Sub, returns 202) and the Pub/Sub subscriber
@@ -68,6 +68,11 @@ double the cost of every signup for data nobody reads in real time.
 - `firestore.rules` — Firestore security rules (commit 4): a client
   may create a `users` document only with the exact shape the
   function writes, and may not read any user's document.
+- `load_test_sketch.py` — a load-test sketch (commit 5): stdlib
+  only, sends N unique signups concurrently and reports 202s /
+  409s / errors plus p50/p95 latency. `--dry-run` runs it
+  against a local stub that mimics the function's status codes,
+  so the sketch itself can be exercised with no GCP at all.
 - `README.md` — this file.
 
 ## Run it locally
@@ -176,6 +181,100 @@ CLI — gcloud does not deploy rules:
 firebase deploy --only firestore:rules
 ```
 
+## Cost notes (commit 5)
+
+The cost question for this API is "how many operations per
+signup" — Firestore charges per document read/write, not per
+hour of provisioned capacity. The counts below are read off
+`main.py`, not estimated: every operation is a line of code
+you can point at.
+
+One signup, happy path, end to end:
+
+| Step | Firestore reads | Firestore writes | Pub/Sub |
+| --- | --- | --- | --- |
+| `register_user`: duplicate check (`doc_ref.get()`) | 1 | — | — |
+| `register_user`: write the user document | — | 1 | — |
+| `register_user`: publish `user-registered` | — | — | 1 publish |
+| `send_welcome`: check the welcome record exists | 1 | — | — |
+| `send_welcome`: write the welcome record | — | 1 | — |
+| `send_welcome`: read the user document | 1 | — | — |
+| `send_welcome`: move the user `pending` → `welcomed` | — | 1 | — |
+| **Total per signup** | **3** | **3** | **1 publish** |
+
+Two paths cost less. A duplicate signup (409) is 1 read, 0
+writes, 0 publishes — the duplicate check fires before anything
+is written. A Pub/Sub redelivery is 1 read, 0 writes — the
+welcome check finds the record and the function returns. The
+fast path the user waits on is 1 read + 1 write + 1 publish;
+the other 2 reads + 2 writes happen in the subscriber, after
+the user already has their 202.
+
+Against the free quotas (checked against Google's pricing pages
+on 5 Dec 2026 — re-check them before promising these numbers
+to anyone, quotas change):
+
+| Service | Free quota | Signups it allows |
+| --- | --- | --- |
+| Firestore (Spark plan) | 50,000 reads/day, 20,000 writes/day, 1 GiB storage | Writes bind first: 20,000 ÷ 3 ≈ 6,600 signups/day (reads allow ≈ 16,600/day) |
+| Pub/Sub | 10 GiB of messages/month | One message per signup, ~50 bytes each — far more than any clinic volume |
+| Cloud Functions (2nd gen) | 2M invocations/month, 400,000 GB-seconds, 200,000 vCPU-seconds | 2 invocations per signup → ≈ 1M signups/month on invocations |
+
+A clinic doing tens of signups a day is orders of magnitude
+inside all three — $0, with no bill to generate: on the Spark
+plan, exceeding a quota stops that product until the quota
+resets instead of charging. Two caveats. First, the quotas are
+per project and shared with anything else in the same project —
+if this API ever shares a project with a busier service, the
+arithmetic above stops applying. Second, the GB-seconds cannot
+be derived from the code — they depend on the memory setting
+and the actual run time — so the invocation count is the number
+to watch, and the pricing calculator is the place to check the
+compute side for a real deployment.
+
+No real billing data exists for this case yet: `deploy.sh` has
+never been run against a real GCP project, so nothing above is
+a measured bill — it is quota arithmetic from the code, which
+is the honest thing to have before the first deploy.
+
+## Load-test sketch (commit 5)
+
+`load_test_sketch.py` sends N unique signups concurrently and
+reports what came back: how many 202s, how many 409s, how many
+errors, and the p50/p95 latency from its own timings. It is a
+sketch, not a benchmark — it proves the shape works under a
+little concurrency and gives numbers to compare against the
+cost notes above; it does not prove the function handles
+production load.
+
+```bash
+# Against the local stub — no GCP, no credentials, safe anywhere:
+python load_test_sketch.py --dry-run
+python load_test_sketch.py --dry-run --count 100 --workers 10
+
+# Against a deployed function — only when you mean it:
+BASE_URL=https://...cloudfunctions.net/register-user \
+    python load_test_sketch.py --count 50 --workers 5
+```
+
+The stub is a tiny `http.server` in the same file that mimics
+the real function's status codes (202 for a new email, 409 for
+one it has already seen, 400 for a bad body), so the sketch
+itself — the concurrency, the counting, the percentiles — can
+be exercised and tested without GCP. It is not the function: it
+does not touch Firestore or Pub/Sub, and its latencies are
+localhost numbers that say nothing about the deployed function.
+
+Two things to know before running it against a real deployment.
+First, a second run returns 409s, not 202s: the sketch uses
+the same email addresses each run (`loadtest-00001@example.com`
+…), and the email is the document id, so a re-run is a duplicate
+signup by design — use a fresh `--prefix` for a clean run. Second,
+a real run creates real user documents in Firestore and real
+welcome records: run it against a throwaway project, or accept
+the test users. The latencies it reports are client-side (network
++ function time), not server-side execution time alone.
+
 ## Firestore rules (commit 4)
 
 `firestore.rules` is the client-side boundary: it binds only
@@ -225,4 +324,28 @@ malicious *client*, IAM stops a compromised *function*.
 - Commit 2 (done 2026-12-02): tests for validation + the 202 path (with fakes) — 9 tests in `test_main.py`, all passing with no GCP credentials.
 - Commit 3 (done 2026-12-03): the Pub/Sub subscriber — `send_welcome` records the welcome in Firestore, idempotent by Pub/Sub message id, and moves the user `pending` → `welcomed`. Tests: 20 (9 existing + 11 new in `test_subscriber.py`).
 - Commit 4 (done 2026-12-04): `deploy.sh` (both functions, project from `PROJECT_ID`, region defaults to Sydney) + `firestore.rules` (create-only with the exact shape, no client reads) + IAM least-privilege notes (runtime accounts: Firestore User + Pub/Sub Publisher/Subscriber; deployer: Functions Developer + Service Account User). Tests: 20/20 still passing, `bash -n deploy.sh` clean.
-- Commit 5: cost notes (per-signup write count) + a load-test sketch.
+- Commit 5 (done 2026-12-05): cost notes (per-signup operation
+  counts read off `main.py`: 3 reads + 3 writes + 1 publish,
+  free-quota arithmetic) + `load_test_sketch.py` (stdlib only,
+  `--dry-run` against a local stub; 50/50 202s locally, a re-run
+  returns 409s by design). Tests: 20/20 still passing.
+
+## Case status — FINISHED (commit 5 of 5)
+
+The case works end to end for its stated purpose: a user
+registers once and gets an immediate 202, the welcome email
+step happens in the background via Pub/Sub, the welcome is
+recorded exactly once (idempotent by message id), and the user
+document moves `pending` → `welcomed`. Deploy with one script
+(`deploy.sh`, both functions, Sydney region), the client-side
+boundary is set (`firestore.rules`, create-only with the exact
+shape), the functions run least-privilege (Firestore User +
+Pub/Sub Publisher/Subscriber, no Owner or Editor), and the cost
+at clinic volume is $0 inside the free quotas.
+
+Honest limits, carried over: `deploy.sh` has never been run
+against a real GCP project, so the API has not served a real
+signup yet; `firestore.rules` has not been validated with the
+Firebase CLI; and the cost notes are quota arithmetic from the
+code, not a measured bill. The next step for this API is a real
+deploy and one real signup — not more code.
