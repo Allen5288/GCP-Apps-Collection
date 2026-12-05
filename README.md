@@ -1,2 +1,31 @@
 # GCP-Apps-Collection
-GCP Deployment Things
+
+GCP deployment things — small, real cases built on Google Cloud,
+one case at a time, in the same pattern as the AWS and Azure
+collections: working code + tests + a README that says what it
+does for a real user and what it honestly costs.
+
+## Cases
+
+- `00 - CloudFunctions-AsyncUserRegisterApi` — **finished, 5/5.**
+  Async user registration on Cloud Functions (2nd gen) +
+  Firestore + Pub/Sub: a signup gets an immediate 202, the
+  welcome step happens in the background, idempotent by Pub/Sub
+  message id. Deploy with one script (`deploy.sh`, Sydney
+  region), least-privilege IAM, cost notes at clinic volume.
+- `01 - Terraform-EventDriven-CloudRun` — pre-existing Terraform
+  sample (event-driven Cloud Run), not a daily case.
+- `02 - CloudFunctions-ImageResize` — **new, day 1 of 5.**
+  GCS-triggered thumbnails: an image upload produces 128/256/512
+  px thumbnails under `thumbs/` in the same bucket. Commit 1 is
+  the scaffold + pure rules (no real resize yet); the Pillow
+  resize + GCS download/upload land in commit 2.
+
+## How the cases are built
+
+Each case takes 3–5 commits: a substantial chunk per commit
+(working code + tests + README/docs in the same commit), and a
+case is finished when it works end to end for its stated
+user/business purpose. Nothing is deployed to a real GCP project
+without saying so in the case README — deploy sketches are
+marked NOT RUN until they have actually run.
