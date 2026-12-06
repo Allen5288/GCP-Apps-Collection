@@ -321,5 +321,21 @@ def test_security_headers_present(fakes):
     )
     assert status == 200
     assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["X-Frame-Options"] == "DENY"
     assert headers["Cache-Control"] == "no-store"
     assert headers["Referrer-Policy"] == "no-referrer"
+    assert "Access-Control-Allow-Origin" not in headers
+
+
+def test_untrusted_origin_omits_acao_and_trusted_origin_allowed(fakes):
+    _b1, s1, h1 = main.register_user(
+        FakeRequest(method="GET", path="/health", headers={"Origin": "https://evil.example"})
+    )
+    assert s1 == 200
+    assert "Access-Control-Allow-Origin" not in h1
+
+    _b2, s2, h2 = main.register_user(
+        FakeRequest(method="GET", path="/health", headers={"Origin": "https://allen5288.github.io"})
+    )
+    assert s2 == 200
+    assert h2["Access-Control-Allow-Origin"] == "https://allen5288.github.io"
