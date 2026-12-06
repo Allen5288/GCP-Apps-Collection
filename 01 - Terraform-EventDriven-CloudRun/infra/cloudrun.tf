@@ -6,10 +6,12 @@ resource "google_cloud_run_v2_service" "ingest" {
 
   template {
     service_account = google_service_account.ingest.email
+    timeout         = "15s"
+    max_instance_request_concurrency = 20
 
     scaling {
       min_instance_count = 0
-      max_instance_count = 2
+      max_instance_count = 1
     }
 
     containers {
@@ -17,6 +19,13 @@ resource "google_cloud_run_v2_service" "ingest" {
 
       ports {
         container_port = 8080
+      }
+
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "256Mi"
+        }
       }
 
       env {
@@ -44,10 +53,12 @@ resource "google_cloud_run_v2_service" "worker" {
 
   template {
     service_account = google_service_account.worker.email
+    timeout         = "15s"
+    max_instance_request_concurrency = 20
 
     scaling {
       min_instance_count = 0
-      max_instance_count = 2
+      max_instance_count = 1
     }
 
     containers {
@@ -55,6 +66,13 @@ resource "google_cloud_run_v2_service" "worker" {
 
       ports {
         container_port = 8080
+      }
+
+      resources {
+        limits = {
+          cpu    = "1"
+          memory = "256Mi"
+        }
       }
 
       env {

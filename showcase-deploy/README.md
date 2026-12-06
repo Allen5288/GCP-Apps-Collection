@@ -2,15 +2,17 @@
 
 Deploy the `00 - CloudFunctions-AsyncUserRegisterApi` showcase backend to Google Cloud in **`us-central1`** (Always-Free Tier eligible) with strict scale-to-zero limits.
 
-## Cost Guardrails
+## Cost & Anti-Abuse Guardrails
 
-| Setting | Value | Monthly Showcase Cost (`us-central1`) |
+| Setting | Value | Protection / Monthly Showcase Cost (`us-central1`) |
 | --- | --- | --- |
 | `--min-instances` | `0` | **\$0.00/mo** when idle |
-| `--max-instances` | `2` | Hard cap against traffic spikes |
+| `--max-instances` | `1` | Hard ceiling against scale-out bills |
+| `--timeout` / `--concurrency` | `15s` / `20` | Blocks slowloris/hung requests |
+| Rate Limit & Body Cap | `10 req/min/IP`, `4 KB` | Rightmost-XFF IP + `60/min` global ceiling |
+| Daily Circuit Breaker | `200 writes`, `1k reads/day` | Halts Firestore & Pub/Sub writes before free tier fills |
+| Runtime Service Account | `sa-register-showcase` | Scoped only to Firestore user + `user-registered` publish |
 | `--memory` | `256Mi` | Covered by 2M free invocations + 360k GB-sec/mo |
-| Firestore Native | `(default)` | Free up to 1 GiB storage & 50k reads/day |
-| Cloud Pub/Sub | `user-registered` | Free up to 10 GiB/month |
 
 ## Deploy
 

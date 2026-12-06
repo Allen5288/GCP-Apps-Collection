@@ -23,6 +23,8 @@ import base64
 import json
 import os
 import re
+import time
+from collections import deque
 from datetime import datetime, timezone
 
 import functions_framework
@@ -37,6 +39,21 @@ WELCOME_COLLECTION = "welcomes"
 TOPIC = os.environ.get("USER_REGISTERED_TOPIC", "user-registered")
 PROJECT = os.environ.get("GCP_PROJECT")
 
+# Cost-protection & anti-abuse guardrails
+MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", "4096"))
+MAX_NAME_LEN = 100
+MAX_EMAIL_LEN = 254
+RATE_LIMIT_WINDOW_SEC = int(os.environ.get("RATE_LIMIT_WINDOW_SEC", "60"))
+RATE_LIMIT_PER_IP_MAX = int(os.environ.get("RATE_LIMIT_PER_IP_MAX", "10"))
+RATE_LIMIT_GLOBAL_MAX = int(os.environ.get("RATE_LIMIT_GLOBAL_MAX", "60"))
+DAILY_WRITE_LIMIT = int(os.environ.get("DAILY_WRITE_LIMIT", "200"))
+DAILY_READ_LIMIT = int(os.environ.get("DAILY_READ_LIMIT", "1000"))
+MAX_TRACKED_IPS = 2000
+
+_ip_hits: dict[str, deque[float]] = {}
+_global_hits: deque[float] = deque()
+_daily_usage = {"day": "", "write": 0, "read": 0}
+
 # Clients are created at import time, not per request: a cold start
 # pays the connection cost once, and warm invocations reuse it.
 # Creating them inside the handler would add the Firestore +
@@ -45,7 +62,7 @@ _db = firestore.Client(project=PROJECT)
 _publisher = pubsub_v1.PublisherClient()
 _topic_path = _publisher.topic_path(PROJECT, TOPIC) if PROJECT else None
 
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+EMAIL_RE = re.compile(r"^[^@\s/]+@[^@\s/]+\.[^@\s/]+$")
 
 
 ALLOWED_ORIGINS = [
@@ -53,6 +70,96 @@ ALLOWED_ORIGINS = [
     for o in os.environ.get("ALLOWED_ORIGINS", "https://allen5288.github.io").split(",")
     if o.strip()
 ]
+
+
+def _reset_guardrails():
+    """Clear in-memory rate-limit and daily quota state (for tests)."""
+    _ip_hits.clear()
+    _global_hits.clear()
+    _daily_usage.update({"day": "", "write": 0, "read": 0})
+
+
+def _is_safe_email(email: str) -> bool:
+    if not email or len(email) > MAX_EMAIL_LEN:
+        return False
+    if "/" in email or ".." in email:
+        return False
+    return bool(EMAIL_RE.match(email))
+
+
+def _client_ip(request) -> str:
+    req_headers = getattr(request, "headers", None) or {}
+    xff = req_headers.get("X-Forwarded-For") or req_headers.get("x-forwarded-for") or ""
+    if xff:
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            # Google Front End appends the real external client IP last.
+            return parts[-1]
+    return getattr(request, "remote_addr", None) or "unknown"
+
+
+def _prune_deque(q: deque[float], now: float) -> None:
+    cutoff = now - RATE_LIMIT_WINDOW_SEC
+    while q and q[0] <= cutoff:
+        q.popleft()
+
+
+def _check_rate_limit(ip: str):
+    now = time.monotonic()
+    _prune_deque(_global_hits, now)
+    if len(_global_hits) >= RATE_LIMIT_GLOBAL_MAX:
+        retry_after = max(1, int(RATE_LIMIT_WINDOW_SEC - (now - _global_hits[0])) + 1)
+        return False, retry_after, "global rate limit exceeded — try again shortly"
+
+    bucket = _ip_hits.get(ip)
+    if bucket is None:
+        if len(_ip_hits) >= MAX_TRACKED_IPS:
+            oldest_ip = next(iter(_ip_hits))
+            _ip_hits.pop(oldest_ip, None)
+        bucket = deque()
+        _ip_hits[ip] = bucket
+    else:
+        _prune_deque(bucket, now)
+
+    if len(bucket) >= RATE_LIMIT_PER_IP_MAX:
+        retry_after = max(1, int(RATE_LIMIT_WINDOW_SEC - (now - bucket[0])) + 1)
+        return False, retry_after, "too many requests — slow down and retry later"
+
+    _global_hits.append(now)
+    bucket.append(now)
+    return True, 0, ""
+
+
+def _sync_daily_bucket() -> None:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if _daily_usage["day"] != today:
+        _daily_usage.update({"day": today, "write": 0, "read": 0})
+
+
+def _daily_quota_available(kind: str) -> bool:
+    _sync_daily_bucket()
+    limit = DAILY_WRITE_LIMIT if kind == "write" else DAILY_READ_LIMIT
+    return _daily_usage.get(kind, 0) < limit
+
+
+def _record_daily_usage(kind: str) -> None:
+    _sync_daily_bucket()
+    _daily_usage[kind] = _daily_usage.get(kind, 0) + 1
+
+
+def _request_too_large(request) -> bool:
+    cl = getattr(request, "content_length", None)
+    if isinstance(cl, int) and cl > MAX_BODY_BYTES:
+        return True
+    get_data = getattr(request, "get_data", None)
+    if callable(get_data):
+        try:
+            raw = get_data(cache=True)
+            if raw is not None and len(raw) > MAX_BODY_BYTES:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _cors_headers(request):
@@ -70,14 +177,21 @@ def _cors_headers(request):
     }
 
 
-def _json_response(payload, status, request):
-    headers = {"Content-Type": "application/json"}
+def _json_response(payload, status, request, extra_headers=None):
+    headers = {
+        "Content-Type": "application/json",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+    }
     headers.update(_cors_headers(request))
+    if extra_headers:
+        headers.update(extra_headers)
     return json.dumps(payload), status, headers
 
 
-def _error(message, status, request=None):
-    return _json_response({"error": message}, status, request)
+def _error(message, status, request=None, extra_headers=None):
+    return _json_response({"error": message}, status, request, extra_headers=extra_headers)
 
 
 @functions_framework.http
@@ -93,9 +207,20 @@ def register_user(request):
         return _json_response({"status": "ok", "service": "register-user"}, 200, request)
 
     if request.method == "GET" and "email" in req_args:
+        allowed, retry_after, reason = _check_rate_limit(_client_ip(request))
+        if not allowed:
+            return _error(reason, 429, request, {"Retry-After": str(retry_after)})
         lookup_email = (req_args.get("email") or "").strip().lower()
-        if not EMAIL_RE.match(lookup_email):
+        if not _is_safe_email(lookup_email):
             return _error("a valid email is required", 400, request)
+        if not _daily_quota_available("read"):
+            return _error(
+                "daily lookup quota reached — showcase circuit breaker active",
+                429,
+                request,
+                {"Retry-After": "3600"},
+            )
+        _record_daily_usage("read")
         snap = _db.collection(COLLECTION).document(lookup_email).get()
         if not snap.exists:
             return _error("user not found", 404, request)
@@ -109,6 +234,13 @@ def register_user(request):
     if request.method != "POST":
         return _error("method not allowed — use POST", 405, request)
 
+    allowed, retry_after, reason = _check_rate_limit(_client_ip(request))
+    if not allowed:
+        return _error(reason, 429, request, {"Retry-After": str(retry_after)})
+
+    if _request_too_large(request):
+        return _error(f"body must not exceed {MAX_BODY_BYTES} bytes", 413, request)
+
     try:
         body = request.get_json(silent=True)
     except Exception:
@@ -116,12 +248,22 @@ def register_user(request):
     if not isinstance(body, dict):
         return _error("body must be valid JSON", 400, request)
 
-    name = (body.get("name") or "").strip()
-    email = (body.get("email") or "").strip().lower()
+    name = (body.get("name") or "").strip() if isinstance(body.get("name"), str) or body.get("name") is None else ""
+    email = (body.get("email") or "").strip().lower() if isinstance(body.get("email"), str) or body.get("email") is None else ""
     if not name:
         return _error("name is required", 400, request)
-    if not EMAIL_RE.match(email):
+    if len(name) > MAX_NAME_LEN:
+        return _error(f"name must be <= {MAX_NAME_LEN} characters", 400, request)
+    if not _is_safe_email(email):
         return _error("a valid email is required", 400, request)
+
+    if not _daily_quota_available("write"):
+        return _error(
+            "daily signup quota reached — showcase circuit breaker active",
+            429,
+            request,
+            {"Retry-After": "3600"},
+        )
 
     # Firestore document id = the email. That makes a duplicate
     # signup the same document, not a second user — the same
@@ -134,6 +276,7 @@ def register_user(request):
     doc_ref = _db.collection(COLLECTION).document(email)
     if doc_ref.get().exists:
         return _error("email already registered", 409, request)
+    _record_daily_usage("write")
     doc_ref.set({"name": name, "email": email, "status": "pending"})
 
     # The event carries the minimum the subscriber needs — the

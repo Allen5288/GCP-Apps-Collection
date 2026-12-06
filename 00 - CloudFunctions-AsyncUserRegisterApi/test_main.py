@@ -119,12 +119,14 @@ class FakePublisher:
 class FakeRequest:
     """The part of the Functions Framework request main uses."""
 
-    def __init__(self, method="POST", body=None, headers=None, path="/", args=None):
+    def __init__(self, method="POST", body=None, headers=None, path="/", args=None, content_length=None, remote_addr="127.0.0.1"):
         self.method = method
         self._body = body
         self.headers = headers or {}
         self.path = path
         self.args = args or {}
+        self.content_length = content_length
+        self.remote_addr = remote_addr
 
     def get_json(self, silent=True):
         if isinstance(self._body, Exception):
@@ -134,6 +136,7 @@ class FakeRequest:
 
 @pytest.fixture
 def fakes(monkeypatch):
+    main._reset_guardrails()
     db = FakeFirestore()
     publisher = FakePublisher()
     monkeypatch.setattr(main, "_db", db)
@@ -144,8 +147,10 @@ def fakes(monkeypatch):
     return db, publisher
 
 
-def _call(body=None, method="POST"):
-    response = main.register_user(FakeRequest(method=method, body=body))
+def _call(body=None, method="POST", headers=None, content_length=None):
+    response = main.register_user(
+        FakeRequest(method=method, body=body, headers=headers, content_length=content_length)
+    )
     payload, status, _headers = response
     return status, json.loads(payload)
 
@@ -255,3 +260,66 @@ def test_status_lookup_by_email_and_health(fakes):
     )
     assert status_health == 200
     assert json.loads(payload_health)["status"] == "ok"
+
+
+def test_oversized_body_is_413(fakes):
+    db, publisher = fakes
+    status, payload = _call(
+        {"name": "Norah", "email": "norah@example.com"},
+        content_length=10000,
+    )
+    assert status == 413
+    assert "bytes" in payload["error"]
+    assert db._collections == {}
+    assert publisher.published == []
+
+
+def test_oversized_name_and_path_traversal_email_are_400(fakes):
+    assert _call({"name": "a" * 101, "email": "ok@example.com"})[0] == 400
+    for bad in ["a/b@example.com", "a..b@example.com", "x" * 250 + "@b.com"]:
+        assert _call({"name": "Norah", "email": bad})[0] == 400
+
+
+def test_rate_limit_blocks_and_ignores_spoofed_leftmost_xff(fakes, monkeypatch):
+    monkeypatch.setattr(main, "RATE_LIMIT_PER_IP_MAX", 3)
+    for i in range(3):
+        st, _ = _call(
+            {"name": "Norah", "email": f"u{i}@example.com"},
+            headers={"X-Forwarded-For": f"1.1.1.{i}, 203.0.113.5"},
+        )
+        assert st == 202
+
+    _body, status, headers = main.register_user(
+        FakeRequest(
+            method="POST",
+            body={"name": "Norah", "email": "u99@example.com"},
+            headers={"X-Forwarded-For": "9.9.9.9, 203.0.113.5"},
+        )
+    )
+    assert status == 429
+    assert int(headers["Retry-After"]) >= 1
+
+
+def test_daily_write_quota_circuit_breaker(fakes, monkeypatch):
+    db, publisher = fakes
+    monkeypatch.setattr(main, "DAILY_WRITE_LIMIT", 2)
+    assert _call({"name": "A", "email": "a@example.com"})[0] == 202
+    assert _call({"name": "B", "email": "b@example.com"})[0] == 202
+
+    _body, status, headers = main.register_user(
+        FakeRequest(method="POST", body={"name": "C", "email": "c@example.com"})
+    )
+    assert status == 429
+    assert int(headers["Retry-After"]) >= 1
+    assert db.doc("users", "c@example.com") is None
+    assert len(publisher.published) == 2
+
+
+def test_security_headers_present(fakes):
+    _body, status, headers = main.register_user(
+        FakeRequest(method="GET", path="/health")
+    )
+    assert status == 200
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["Cache-Control"] == "no-store"
+    assert headers["Referrer-Policy"] == "no-referrer"

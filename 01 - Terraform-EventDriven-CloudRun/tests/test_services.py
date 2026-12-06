@@ -24,6 +24,7 @@ def _load_module(name: str, file_path: Path):
 @pytest.fixture()
 def ingest_client(monkeypatch):
     ingest_mod = _load_module("ingest_app", ROOT / "services" / "ingest" / "app.py")
+    ingest_mod._reset_guardrails()
     monkeypatch.setattr(ingest_mod, "PROJECT_ID", "test-project")
     monkeypatch.setattr(ingest_mod, "TOPIC_ID", "order-events-dev")
 
@@ -158,6 +159,7 @@ def test_ingest_cors_headers(ingest_client):
 
 def test_ingest_status_read_disabled_and_enabled(monkeypatch):
     ingest_mod = _load_module("ingest_app_status", ROOT / "services" / "ingest" / "app.py")
+    ingest_mod._reset_guardrails()
     client = ingest_mod.app.test_client()
 
     monkeypatch.setattr(ingest_mod, "ENABLE_STATUS_READ", False)
@@ -186,3 +188,70 @@ def test_ingest_status_read_disabled_and_enabled(monkeypatch):
     resp = client.get("/events/evt-1")
     assert resp.status_code == 200
     assert resp.get_json()["status"] == "processed"
+
+
+def test_ingest_security_and_bill_guardrails(monkeypatch):
+    ingest_mod = _load_module("ingest_app_sec", ROOT / "services" / "ingest" / "app.py")
+    ingest_mod._reset_guardrails()
+    monkeypatch.setattr(ingest_mod, "PROJECT_ID", "test-project")
+    monkeypatch.setattr(ingest_mod, "TOPIC_ID", "order-events-dev")
+
+    fake_future = MagicMock()
+    fake_future.result.return_value = "msg-1"
+    fake_publisher = MagicMock()
+    fake_publisher.topic_path.return_value = "projects/test-project/topics/order-events-dev"
+    fake_publisher.publish.return_value = fake_future
+    monkeypatch.setattr(ingest_mod, "get_publisher", lambda: fake_publisher)
+
+    client = ingest_mod.app.test_client()
+
+    # 1) Invalid event_id rejected
+    bad_id = client.post(
+        "/events",
+        json={"event_id": "bad..id", "event_type": "order.created", "payload": {}},
+    )
+    assert bad_id.status_code == 400
+
+    # 2) Oversized body -> 413
+    oversized = client.post(
+        "/events",
+        data="x" * (20 * 1024),
+        content_type="application/json",
+    )
+    assert oversized.status_code == 413
+
+    # 3) Per-IP rate limit cannot be bypassed via leftmost X-Forwarded-For spoofing
+    monkeypatch.setattr(ingest_mod, "RATE_LIMIT_PER_IP_MAX", 2)
+    for idx in range(2):
+        r = client.post(
+            "/events",
+            headers={"X-Forwarded-For": f"1.1.1.{idx}, 203.0.113.9"},
+            json={"event_id": f"evt-{idx}", "event_type": "order.created", "payload": {}},
+        )
+        assert r.status_code == 202
+    blocked = client.post(
+        "/events",
+        headers={"X-Forwarded-For": "9.9.9.9, 203.0.113.9"},
+        json={"event_id": "evt-99", "event_type": "order.created", "payload": {}},
+    )
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) >= 1
+    assert blocked.headers["X-Content-Type-Options"] == "nosniff"
+
+    # 4) Daily publish quota circuit breaker stops Pub/Sub calls
+    ingest_mod._reset_guardrails()
+    monkeypatch.setattr(ingest_mod, "RATE_LIMIT_PER_IP_MAX", 100)
+    monkeypatch.setattr(ingest_mod, "DAILY_PUBLISH_LIMIT", 1)
+    assert (
+        client.post(
+            "/events",
+            json={"event_id": "evt-a", "event_type": "order.created", "payload": {}},
+        ).status_code
+        == 202
+    )
+    quota_hit = client.post(
+        "/events",
+        json={"event_id": "evt-b", "event_type": "order.created", "payload": {}},
+    )
+    assert quota_hit.status_code == 429
+    assert fake_publisher.publish.call_count == 3
