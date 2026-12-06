@@ -1,0 +1,51 @@
+name: GCP Showcase CI & Optional Deploy
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest flask==3.1.0 google-api-core google-cloud-pubsub==2.25.2 google-cloud-firestore==2.20.1 functions-framework pillow
+      - name: Run 00 AsyncUserRegisterApi tests
+        working-directory: "00 - CloudFunctions-AsyncUserRegisterApi"
+        run: python -m pytest -v
+      - name: Run 01 Terraform-EventDriven-CloudRun unit tests
+        working-directory: "01 - Terraform-EventDriven-CloudRun"
+        run: python -m pytest -v tests/test_services.py
+      - name: Run 02 CloudFunctions-ImageResize tests
+        working-directory: "02 - CloudFunctions-ImageResize"
+        run: python -m pytest tests/ -v
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && vars.GCP_PROJECT_ID != '' && vars.GCP_WIF_PROVIDER != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Deploy scale-to-zero GCP showcase
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+        run: bash ./showcase-deploy/deploy-showcase.sh

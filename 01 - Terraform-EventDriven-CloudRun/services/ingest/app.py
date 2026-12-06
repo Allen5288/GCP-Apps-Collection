@@ -12,8 +12,16 @@ app = Flask(__name__)
 
 PROJECT_ID = os.environ.get("GCP_PROJECT", "")
 TOPIC_ID = os.environ.get("PUBSUB_TOPIC", "order-events")
+COLLECTION = os.environ.get("FIRESTORE_COLLECTION", "processed_events")
+ENABLE_STATUS_READ = os.environ.get("ENABLE_STATUS_READ", "false").lower() == "true"
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("ALLOWED_ORIGINS", "https://allen5288.github.io").split(",")
+    if o.strip()
+]
 
 _publisher = None
+_db = None
 
 
 def get_publisher():
@@ -23,13 +31,71 @@ def get_publisher():
     return _publisher
 
 
+def get_db():
+    global _db
+    if _db is None:
+        from google.cloud import firestore
+
+        _db = firestore.Client(project=PROJECT_ID or None)
+    return _db
+
+
 def get_topic_path(publisher):
     return publisher.topic_path(PROJECT_ID, TOPIC_ID)
+
+
+def _allowed_origin(req_origin):
+    if req_origin and (
+        req_origin in ALLOWED_ORIGINS
+        or req_origin.startswith("http://localhost:")
+        or req_origin.startswith("http://127.0.0.1:")
+    ):
+        return req_origin
+    return ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "https://allen5288.github.io"
+
+
+@app.after_request
+def add_cors_headers(response):
+    origin = _allowed_origin(request.headers.get("Origin", ""))
+    response.headers["Access-Control-Allow-Origin"] = origin
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    response.headers["Access-Control-Max-Age"] = "3600"
+    response.headers["Vary"] = "Origin"
+    return response
+
+
+@app.route("/events", methods=["OPTIONS"])
+@app.route("/events/<event_id>", methods=["OPTIONS"])
+def events_preflight(event_id=None):
+    return "", 204
 
 
 @app.get("/healthz")
 def healthz():
     return jsonify({"status": "ok"}), 200
+
+
+@app.get("/events/<event_id>")
+def get_event_status(event_id):
+    if not ENABLE_STATUS_READ:
+        return jsonify({"error": "status read endpoint is disabled"}), 404
+    db = get_db()
+    snap = db.collection(COLLECTION).document(event_id).get()
+    if not snap.exists:
+        return jsonify({"event_id": event_id, "status": "pending"}), 202
+    data = snap.to_dict() or {}
+    return (
+        jsonify(
+            {
+                "event_id": event_id,
+                "status": "processed",
+                "event_type": data.get("event_type"),
+                "processed_at": data.get("processed_at"),
+            }
+        ),
+        200,
+    )
 
 
 @app.post("/events")
