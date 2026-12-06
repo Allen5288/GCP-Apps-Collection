@@ -18,6 +18,8 @@ PROJECT_ID="${GCP_PROJECT_ID:-${PROJECT_ID:-}}"
 REGION="${GCP_REGION:-us-central1}"
 TOPIC="${USER_REGISTERED_TOPIC:-user-registered}"
 ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-https://allen5288.github.io}"
+SHOWCASE_SA_NAME="${SHOWCASE_SA_NAME:-sa-register-showcase}"
+RUNTIME_SA="${CLOUD_RUN_SA:-$SHOWCASE_SA_NAME@$PROJECT_ID.iam.gserviceaccount.com}"
 
 if [ -z "$PROJECT_ID" ]; then
   echo "Error: GCP_PROJECT_ID is required. Example: GCP_PROJECT_ID=my-gemini-project $0" >&2
@@ -37,6 +39,7 @@ gcloud services enable \
   firestore.googleapis.com \
   cloudbuild.googleapis.com \
   eventarc.googleapis.com \
+  iam.googleapis.com \
   --project "$PROJECT_ID"
 
 echo "==> Ensuring Pub/Sub topic $TOPIC exists..."
@@ -49,7 +52,32 @@ if ! gcloud firestore databases describe --project "$PROJECT_ID" >/dev/null 2>&1
   gcloud firestore databases create --location="$REGION" --type=firestore-native --project "$PROJECT_ID"
 fi
 
-echo "==> Deploying 00 - CloudFunctions-AsyncUserRegisterApi (scale-to-zero, max 2 instances)..."
+echo "==> Ensuring least-privilege service account $RUNTIME_SA..."
+SA_FLAG=()
+if [ -z "${CLOUD_RUN_SA:-}" ]; then
+  if ! gcloud iam service-accounts describe "$RUNTIME_SA" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    gcloud iam service-accounts create "$SHOWCASE_SA_NAME" \
+      --display-name="GCP Register Showcase Least-Privilege SA" \
+      --project "$PROJECT_ID" || true
+  fi
+  if gcloud iam service-accounts describe "$RUNTIME_SA" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+      --member="serviceAccount:$RUNTIME_SA" \
+      --role="roles/datastore.user" --quiet >/dev/null || true
+    gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+      --member="serviceAccount:$RUNTIME_SA" \
+      --role="roles/logging.logWriter" --quiet >/dev/null || true
+    gcloud pubsub topics add-iam-policy-binding "$TOPIC" \
+      --project "$PROJECT_ID" \
+      --member="serviceAccount:$RUNTIME_SA" \
+      --role="roles/pubsub.publisher" --quiet >/dev/null || true
+    SA_FLAG=(--run-service-account "$RUNTIME_SA")
+  fi
+else
+  SA_FLAG=(--run-service-account "$RUNTIME_SA")
+fi
+
+echo "==> Deploying 00 - CloudFunctions-AsyncUserRegisterApi (scale-to-zero, max 1 instance, 15s timeout)..."
 FN_DIR="$REPO_ROOT/00 - CloudFunctions-AsyncUserRegisterApi"
 
 gcloud functions deploy register-user \
@@ -61,9 +89,12 @@ gcloud functions deploy register-user \
   --allow-unauthenticated \
   --entry-point register_user \
   --memory 256Mi \
+  --timeout 15s \
+  --concurrency 20 \
   --min-instances 0 \
-  --max-instances 2 \
-  --set-env-vars "GCP_PROJECT=$PROJECT_ID,USER_REGISTERED_TOPIC=$TOPIC,ALLOWED_ORIGINS=$ALLOWED_ORIGINS" \
+  --max-instances 1 \
+  "${SA_FLAG[@]}" \
+  --set-env-vars "GCP_PROJECT=$PROJECT_ID,USER_REGISTERED_TOPIC=$TOPIC,ALLOWED_ORIGINS=$ALLOWED_ORIGINS,RATE_LIMIT_PER_IP_MAX=10,RATE_LIMIT_GLOBAL_MAX=60,DAILY_WRITE_LIMIT=200,DAILY_READ_LIMIT=1000,MAX_BODY_BYTES=4096" \
   --source "$FN_DIR"
 
 gcloud functions deploy send-welcome \
@@ -74,8 +105,11 @@ gcloud functions deploy send-welcome \
   --trigger-topic "$TOPIC" \
   --entry-point send_welcome \
   --memory 256Mi \
+  --timeout 15s \
+  --concurrency 10 \
   --min-instances 0 \
-  --max-instances 2 \
+  --max-instances 1 \
+  "${SA_FLAG[@]}" \
   --set-env-vars "GCP_PROJECT=$PROJECT_ID,USER_REGISTERED_TOPIC=$TOPIC" \
   --source "$FN_DIR"
 

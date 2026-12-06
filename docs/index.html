@@ -709,12 +709,33 @@ function logLine(box, cls, text) {
   box.scrollTop = box.scrollHeight;
 }
 
+function sanitizeApiUrl(raw) {
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw.trim());
+    const isLocal = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+    if (parsed.protocol === "https:" || (parsed.protocol === "http:" && isLocal)) {
+      return (parsed.origin + parsed.pathname).replace(/\/+$/, "");
+    }
+  } catch (_) {}
+  return "";
+}
+
 async function connectLiveUrl(rawUrl) {
-  const url = (rawUrl || "").trim().replace(/\/+$/, "");
+  const raw = (rawUrl || "").trim();
+  const url = sanitizeApiUrl(raw);
   const badge = document.getElementById("gcpModeBadge");
   const hint = document.getElementById("gcpModeHint");
   const label = document.getElementById("regTransportLabel");
-  if (!url) return;
+  if (!raw) return;
+  if (!url) {
+    activeApiUrl = "";
+    badge.textContent = "Sandbox Mode (Unsafe URL Blocked)";
+    badge.classList.remove("live");
+    hint.textContent = "Only https:// or http://localhost endpoints are allowed — running browser sandbox.";
+    label.textContent = "Mode: Browser Sandbox";
+    return;
+  }
   try {
     const resp = await fetch(url + "/health");
     if (!resp.ok) throw new Error("HTTP " + resp.status);
@@ -760,6 +781,11 @@ async function submitGcpRegister() {
         document.getElementById("gcp-n3").classList.add("active");
         logLine(log, "log-ok", `← HTTP 202 ${JSON.stringify(data)}`);
         setTimeout(() => pollGcpStatus(), 1100);
+      } else if (res.status === 429) {
+        const ra = res.headers.get("Retry-After") || "60";
+        status.textContent = `429 Retry-After ${ra}s`;
+        document.getElementById("gcp-n1").classList.add("warn");
+        logLine(log, "log-warn", `← HTTP 429 Guardrail active (retry in ${ra}s): ${JSON.stringify(data)}`);
       } else {
         document.getElementById("gcp-n1").classList.add(res.status === 409 ? "warn" : "err");
         logLine(log, res.status === 409 ? "log-warn" : "log-err", `← HTTP ${res.status} ${JSON.stringify(data)}`);
@@ -821,6 +847,12 @@ async function pollGcpStatus() {
   if (activeApiUrl) {
     const res = await fetch(`${activeApiUrl}/?email=${encodeURIComponent(email)}`);
     const data = await res.json();
+    if (res.status === 429) {
+      const ra = res.headers.get("Retry-After") || "60";
+      status.textContent = `429 Retry-After ${ra}s`;
+      logLine(log, "log-warn", `GET /?email=${email} → 429 Guardrail active (retry in ${ra}s): ${JSON.stringify(data)}`);
+      return;
+    }
     status.textContent = `Status: ${data.status || res.status}`;
     if (data.status === "welcomed") {
       document.getElementById("gcp-e3").classList.add("active");
@@ -953,7 +985,7 @@ document.getElementById("gcsBigBtn").addEventListener("click", () => {
   evaluateGcsEvent();
 });
 
-const urlApiParam = new URLSearchParams(window.location.search).get("api") || SHOWCASE_CONFIG.apiBaseUrl;
+const urlApiParam = sanitizeApiUrl(new URLSearchParams(window.location.search).get("api") || SHOWCASE_CONFIG.apiBaseUrl);
 if (urlApiParam) {
   document.getElementById("gcpApiInput").value = urlApiParam;
   connectLiveUrl(urlApiParam);
