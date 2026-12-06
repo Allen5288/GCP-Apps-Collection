@@ -89,6 +89,7 @@ gcloud functions deploy register-user \
   --allow-unauthenticated \
   --entry-point register_user \
   --memory 256Mi \
+  --cpu 1 \
   --timeout 15s \
   --concurrency 20 \
   --min-instances 0 \
@@ -105,6 +106,7 @@ gcloud functions deploy send-welcome \
   --trigger-topic "$TOPIC" \
   --entry-point send_welcome \
   --memory 256Mi \
+  --cpu 1 \
   --timeout 15s \
   --concurrency 10 \
   --min-instances 0 \
