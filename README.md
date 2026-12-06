@@ -1,5 +1,7 @@
 # GCP-Apps-Collection
 
+> **Live Interactive Showcase:** [allen5288.github.io/GCP-Apps-Collection](https://allen5288.github.io/GCP-Apps-Collection/) · **Main Portfolio:** [allen5288.github.io](https://allen5288.github.io/) · **Deploy Script:** [`showcase-deploy/deploy-showcase.sh`](./showcase-deploy/deploy-showcase.sh)
+
 GCP deployment things — small, real cases built on Google Cloud,
 one case at a time, in the same pattern as the AWS and Azure
 collections: working code + tests + a README that says what it

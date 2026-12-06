@@ -146,3 +146,43 @@ def test_worker_idempotent_processing(worker_client):
     resp2 = client.post("/", json=push_body)
     assert resp2.status_code == 204
     assert len(store) == 1
+
+
+def test_ingest_cors_headers(ingest_client):
+    client, _ = ingest_client
+    resp = client.options("/events", headers={"Origin": "https://allen5288.github.io"})
+    assert resp.status_code == 204
+    assert resp.headers["Access-Control-Allow-Origin"] == "https://allen5288.github.io"
+    assert "POST" in resp.headers["Access-Control-Allow-Methods"]
+
+
+def test_ingest_status_read_disabled_and_enabled(monkeypatch):
+    ingest_mod = _load_module("ingest_app_status", ROOT / "services" / "ingest" / "app.py")
+    client = ingest_mod.app.test_client()
+
+    monkeypatch.setattr(ingest_mod, "ENABLE_STATUS_READ", False)
+    assert client.get("/events/evt-1").status_code == 404
+
+    class FakeSnap:
+        exists = True
+
+        def to_dict(self):
+            return {"event_type": "order.created", "processed_at": "2026-12-05T00:00:00Z"}
+
+    class FakeDoc:
+        def get(self):
+            return FakeSnap()
+
+    class FakeCol:
+        def document(self, _id):
+            return FakeDoc()
+
+    class FakeDB:
+        def collection(self, _name):
+            return FakeCol()
+
+    monkeypatch.setattr(ingest_mod, "ENABLE_STATUS_READ", True)
+    monkeypatch.setattr(ingest_mod, "get_db", lambda: FakeDB())
+    resp = client.get("/events/evt-1")
+    assert resp.status_code == 200
+    assert resp.get_json()["status"] == "processed"

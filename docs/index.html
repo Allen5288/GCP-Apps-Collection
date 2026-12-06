@@ -1,0 +1,965 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Interactive Google Cloud showcase by Allen Xie — Cloud Functions 2nd gen Async Register API, Terraform Event-Driven Cloud Run with least-privilege IAM, and GCS Image Resize Pipeline.">
+<link rel="icon" href="data:,">
+<title>GCP Apps Collection — Live Cloud Run &amp; Serverless Showcase | Allen Xie</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Public+Sans:wght@400;500;600;700;800&family=Source+Serif+4:ital,opsz,wght@0,8..60,500;0,8..60,600;1,8..60,500&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#f6f6f1;
+    --bg-soft:#eeeee6;
+    --surface:#ffffff;
+    --surface2:#eeeee6;
+    --ink:#121613;
+    --ink-2:#3a443d;
+    --muted:#5b655f;
+    --line:#dddcd2;
+    --line-strong:#c6c4b8;
+    --accent:#0a6b4f;
+    --accent-ink:#ffffff;
+    --accent-soft:#dff0e8;
+    --gcp:#1a73e8;
+    --gcp-soft:#e4effd;
+    --amber:#9a5b13;
+    --amber-soft:#fdf0d5;
+    --danger:#a61b1b;
+    --danger-soft:#fbe8e8;
+    --code-bg:#111714;
+    --code-ink:#d9e8de;
+    --code-dim:#7d8f83;
+    --radius:16px;
+    --shadow:0 1px 2px rgba(18,22,19,.04),0 10px 28px -16px rgba(18,22,19,.12);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0e1210;
+      --bg-soft:#141a17;
+      --surface:#171c19;
+      --surface2:#1e2420;
+      --ink:#edf2ee;
+      --ink-2:#c4cec7;
+      --muted:#9aa8a0;
+      --line:#2a332e;
+      --line-strong:#39443d;
+      --accent:#3ecf9b;
+      --accent-ink:#07120c;
+      --accent-soft:#17362b;
+      --gcp:#7ab3ff;
+      --gcp-soft:#132742;
+      --amber:#eab354;
+      --amber-soft:#352811;
+      --danger:#f87171;
+      --danger-soft:#3a1717;
+      --code-bg:#080a09;
+      --code-ink:#d9e8de;
+      --code-dim:#7d8f83;
+      --shadow:0 1px 2px rgba(0,0,0,.35),0 14px 32px -18px rgba(0,0,0,.65);
+    }
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  @media (prefers-reduced-motion: reduce){
+    html{scroll-behavior:auto}
+    *,*::before,*::after{animation:none!important;transition:none!important}
+  }
+  body{
+    margin:0;background:var(--bg);color:var(--ink);
+    font-family:"Public Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+    font-size:16px;line-height:1.58;-webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
+  .serif{font-family:"Source Serif 4",Georgia,serif}
+  .mono{font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+  .wrap{max-width:1140px;margin:0 auto;padding:0 22px}
+
+  .topbar{
+    position:sticky;top:0;z-index:40;
+    background:color-mix(in srgb,var(--bg) 90%,transparent);
+    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+    border-bottom:1px solid var(--line);
+  }
+  .topbar-in{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:60px;flex-wrap:wrap;padding:6px 0}
+  .top-left{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  .back-portfolio{
+    display:inline-flex;align-items:center;gap:6px;font-size:13.5px;font-weight:700;color:var(--ink-2);
+    background:var(--surface);border:1px solid var(--line-strong);padding:7px 12px;border-radius:999px;min-height:36px;
+  }
+  .back-portfolio:hover{background:var(--surface2);color:var(--ink);text-decoration:none}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:-.015em;color:var(--ink)}
+  .mark{width:36px;height:36px;border-radius:10px;background:var(--ink);color:var(--bg);display:grid;place-items:center;font-family:"IBM Plex Mono",monospace;font-size:12px;font-weight:600}
+  .nav{display:flex;gap:4px;flex-wrap:wrap}
+  .nav a{color:var(--ink-2);font-size:14px;font-weight:600;padding:8px 12px;border-radius:8px;min-height:38px;display:inline-flex;align-items:center}
+  .nav a:hover{background:var(--surface2);color:var(--ink);text-decoration:none}
+
+  .btn{
+    display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px;padding:9px 16px;border-radius:10px;
+    font:inherit;font-size:14px;font-weight:700;cursor:pointer;border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);
+    transition:transform .12s ease,background .15s ease;
+  }
+  .btn:hover{background:var(--surface2);text-decoration:none}
+  .btn:active{transform:translateY(1px)}
+  .btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+  .btn.dark{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+  .btn.sm{min-height:36px;padding:6px 12px;font-size:13px}
+
+  .hero{padding:42px 0 24px}
+  .status-strip{
+    display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+    background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:10px 14px;margin-bottom:14px;font-size:13.5px;
+  }
+  .status-left{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .mode-pill{font-family:"IBM Plex Mono",monospace;font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;background:var(--amber-soft);color:var(--amber)}
+  .mode-pill.live{background:var(--accent-soft);color:var(--accent)}
+  .api-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .api-bar input{
+    padding:7px 11px;border-radius:8px;border:1px solid var(--line-strong);background:var(--bg);color:var(--ink);
+    font-family:"IBM Plex Mono",monospace;font-size:12.5px;min-width:260px;
+  }
+  .mirror-links{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .cloud-pill{
+    display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;font-weight:700;font-size:12.5px;
+    border:1px solid var(--line-strong);color:var(--ink-2);background:var(--bg);
+  }
+  .cloud-pill.current{background:var(--gcp-soft);color:var(--gcp);border-color:color-mix(in srgb,var(--gcp) 35%,transparent)}
+
+  .hero-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:30px;align-items:start;margin-top:16px}
+  .domain-tag{
+    display:inline-flex;align-items:center;gap:8px;background:var(--gcp-soft);color:var(--gcp);
+    font-family:"IBM Plex Mono",monospace;font-size:12.5px;font-weight:600;padding:6px 11px;border-radius:999px;
+  }
+  h1{font-family:"Source Serif 4",Georgia,serif;font-weight:600;font-size:clamp(34px,4.8vw,54px);line-height:1.06;letter-spacing:-.02em;margin:14px 0 14px}
+  h1 em{font-style:italic;color:var(--accent)}
+  .lead{font-size:17.5px;color:var(--ink-2);max-width:640px;margin:0}
+  .hero-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:22px}
+  .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:24px}
+  .stat{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:15px}
+  .stat strong{font-family:"Source Serif 4",Georgia,serif;font-size:28px;display:block;line-height:1.1}
+  .stat span{font-size:13px;color:var(--muted);font-weight:600}
+
+  .terminal{background:var(--code-bg);color:var(--code-ink);border-radius:var(--radius);border:1px solid var(--line);box-shadow:var(--shadow);overflow:hidden}
+  .terminal-head{display:flex;align-items:center;gap:7px;padding:11px 16px;border-bottom:1px solid rgba(255,255,255,.08)}
+  .terminal-head i{width:10px;height:10px;border-radius:50%;background:#3a4740;display:block}
+  .terminal-head span{margin-left:6px;font-size:12px;color:var(--code-dim)}
+  .terminal pre{margin:0;padding:18px;font-size:12.5px;line-height:1.68;white-space:pre-wrap;overflow-x:auto}
+  .terminal b{color:#7ee2b8;font-weight:600}
+
+  .section{padding:34px 0}
+  .sec-head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;flex-wrap:wrap;margin-bottom:18px}
+  .sec-head h2{font-family:"Source Serif 4",Georgia,serif;font-size:clamp(26px,3.2vw,34px);font-weight:600;letter-spacing:-.015em;margin:0}
+  .sec-head p{color:var(--muted);margin:6px 0 0;max-width:660px}
+
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:20px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:12px}
+  .card-top{display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap}
+  .tag{font-family:"IBM Plex Mono",monospace;font-size:11.2px;font-weight:600;padding:4px 9px;border-radius:999px;background:var(--surface2);color:var(--ink-2)}
+  .tag.live{background:var(--accent-soft);color:var(--accent)}
+  .tag.gcp{background:var(--gcp-soft);color:var(--gcp)}
+  .card h3{margin:0;font-family:"Source Serif 4",Georgia,serif;font-size:21px;font-weight:600;line-height:1.22}
+  .card p{margin:0;color:var(--ink-2);font-size:14.5px}
+  .stack{display:flex;gap:6px;flex-wrap:wrap}
+  .chip{font-family:"IBM Plex Mono",monospace;font-size:11.5px;border:1px solid var(--line-strong);padding:3px 8px;border-radius:999px;color:var(--ink-2);background:var(--bg)}
+  .path{font-family:"IBM Plex Mono",monospace;font-size:11.5px;background:var(--bg-soft);padding:7px 9px;border-radius:8px;color:var(--ink-2);word-break:break-all}
+  .card-foot{margin-top:auto;padding-top:10px;border-top:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+
+  .lab-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+  .lab-tab{border:1px solid var(--line-strong);background:var(--surface);color:var(--ink-2);padding:10px 15px;border-radius:10px;font:inherit;font-size:14px;font-weight:700;cursor:pointer;min-height:44px}
+  .lab-tab.active{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+  .lab-panel{background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
+  .lab-panel[hidden]{display:none}
+  .lab-head{background:var(--ink);color:var(--bg);padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+  .lab-head span{font-family:"IBM Plex Mono",monospace;font-size:12px;opacity:.82}
+  .lab-body{padding:20px}
+
+  .flow-wrap{background:var(--bg-soft);border:1px solid var(--line);border-radius:14px;padding:14px;overflow-x:auto;margin-bottom:18px}
+  .flow-svg{width:100%;min-width:680px;height:auto;display:block}
+  .node-box{fill:var(--surface);stroke:var(--line-strong);stroke-width:1.6;transition:stroke .2s,fill .2s}
+  .node-box.active{fill:var(--accent-soft);stroke:var(--accent);stroke-width:2.5}
+  .node-box.warn{fill:var(--amber-soft);stroke:var(--amber);stroke-width:2.5}
+  .node-box.err{fill:var(--danger-soft);stroke:var(--danger);stroke-width:2.5}
+  .node-title{fill:var(--ink);font-family:"Public Sans",sans-serif;font-size:12.5px;font-weight:800}
+  .node-sub{fill:var(--muted);font-family:"IBM Plex Mono",monospace;font-size:10.5px}
+  .edge{stroke:var(--line-strong);stroke-width:2;fill:none}
+  .edge.active{stroke:var(--accent);stroke-width:3}
+  .edge.err{stroke:var(--danger);stroke-width:3}
+
+  .lab-grid{display:grid;grid-template-columns:1fr 1.08fr;gap:18px;align-items:start}
+  .form-box{background:var(--bg);border:1px solid var(--line);border-radius:14px;padding:16px}
+  .field{margin-bottom:12px}
+  .field label{display:block;font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin-bottom:5px}
+  .field input,.field select{width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);font:inherit;font-size:14px}
+  .two-fields{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .console-box{background:var(--code-bg);color:var(--code-ink);border-radius:14px;padding:16px;font-family:"IBM Plex Mono",monospace;font-size:12px;line-height:1.65}
+  .console-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,.12)}
+  .console-log{max-height:300px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
+  .log-ok{color:#7ee2b8}
+  .log-warn{color:#f6c46b}
+  .log-err{color:#fca5a5}
+  .log-dim{color:#8da194}
+
+  .iam-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:16px}
+  .iam-card{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:14px;cursor:pointer;text-align:left;font:inherit;color:inherit}
+  .iam-card.active{border-color:var(--accent);background:var(--accent-soft)}
+  .iam-card strong{display:block;font-family:"IBM Plex Mono",monospace;font-size:12.5px}
+  .iam-card span{font-size:13px;color:var(--muted)}
+
+  .table-wrap{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+  table{width:100%;border-collapse:collapse;font-size:14.5px}
+  th,td{text-align:left;padding:13px 16px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:12.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);background:var(--bg-soft)}
+  tr:last-child td{border-bottom:none}
+
+  .ext-box{background:var(--ink);color:var(--bg);border-radius:var(--radius);padding:24px;display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap}
+  .ext-box p{margin:6px 0 0;opacity:.82;max-width:650px}
+
+  footer{border-top:1px solid var(--line);padding:30px 0 46px;margin-top:26px;font-size:14px;color:var(--muted)}
+  .switcher{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 18px}
+  .switcher a{padding:6px 12px;border-radius:999px;border:1px solid var(--line-strong);background:var(--surface);color:var(--ink-2);font-weight:600;font-size:13px}
+  .switcher a.current{background:var(--accent-soft);color:var(--accent);border-color:var(--accent)}
+
+  @media (max-width:920px){
+    .hero-grid,.grid,.lab-grid,.iam-grid,.two-fields{grid-template-columns:1fr}
+    .nav{display:none}
+    .api-bar input{min-width:180px}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="wrap topbar-in">
+    <div class="top-left">
+      <a class="back-portfolio" href="https://allen5288.github.io/#work">← Portfolio</a>
+      <div class="brand">
+        <div class="mark">GCP</div>
+        <div>GCP Apps Collection</div>
+      </div>
+    </div>
+    <nav class="nav" aria-label="Page sections">
+      <a href="#projects">Projects</a>
+      <a href="#lab">Live &amp; Sandbox Labs</a>
+      <a href="#cost">Cost Control</a>
+      <a href="#add">Deploy Guide</a>
+    </nav>
+    <a class="btn dark sm" href="https://github.com/Allen5288/GCP-Apps-Collection" target="_blank" rel="noopener">GitHub Repo ↗</a>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <div class="status-strip">
+      <div class="status-left">
+        <span class="mode-pill" id="gcpModeBadge">Sandbox Mode (Deploy-Ready)</span>
+        <span id="gcpModeHint" style="color:var(--muted)">No live Cloud Function URL configured yet — paste one or deploy <span class="mono">showcase-deploy/deploy-showcase.sh</span></span>
+      </div>
+      <div class="api-bar">
+        <input id="gcpApiInput" type="url" placeholder="https://register-user-...run.app">
+        <button class="btn sm primary" type="button" id="connectGcpBtn">Connect Live GCP</button>
+      </div>
+    </div>
+
+    <div class="status-strip">
+      <span><strong>Multi-Cloud Mirror:</strong> Compare Cloud Functions + Pub/Sub + Firestore against AWS &amp; Azure</span>
+      <div class="mirror-links">
+        <a class="cloud-pill" href="https://allen5288.github.io/AWS-Apps-Collection/">AWS Mirror</a>
+        <a class="cloud-pill" href="https://allen5288.github.io/Azure-Apps-Collection/">Azure Mirror</a>
+        <span class="cloud-pill current">GCP (Current)</span>
+      </div>
+    </div>
+
+    <div class="hero-grid">
+      <div>
+        <span class="domain-tag">GCP · Cloud Run v2 · Cloud Functions 2nd Gen · Terraform</span>
+        <h1>Serverless <em>Google Cloud</em> engineered for zero idle waste.</h1>
+        <p class="lead">Real GCP builds with scale-to-zero Cloud Run &amp; Cloud Functions (2nd gen), Terraform-provisioned least-privilege Service Accounts, Pub/Sub Dead-Letter Queues, Firestore idempotency, and GCS thumbnail rules — ready for your Gemini GCP project.</p>
+        <div class="hero-actions">
+          <a class="btn primary" href="#lab">Launch Live / Sandbox Labs ↓</a>
+          <a class="btn" href="#cost">Inspect Free-Tier Cost Control</a>
+        </div>
+        <div class="stats">
+          <div class="stat"><strong id="projCount">3</strong><span>GCP cases</span></div>
+          <div class="stat"><strong>~$0.00</strong><span>Monthly idle cost</span></div>
+          <div class="stat"><strong>3 SAs</strong><span>Least-privilege IAM</span></div>
+        </div>
+      </div>
+
+      <div class="terminal" aria-label="GCP repository map">
+        <div class="terminal-head"><i></i><i></i><i></i><span>gcp-apps-collection — architecture</span></div>
+        <pre><b>GCP-Apps-Collection/</b>
+├─ docs/index.html                         ← this live showcase
+├─ showcase-deploy/deploy-showcase.sh      ← scale-to-zero us-central1 script
+├─ 00 - CloudFunctions-AsyncUserRegisterApi/
+│  └─ HTTP 202 + CORS + status read → Pub/Sub → Firestore (welcomed)
+├─ 01 - Terraform-EventDriven-CloudRun/
+│  └─ ingest → Pub/Sub OIDC Push → private worker → Firestore + DLQ
+└─ 02 - CloudFunctions-ImageResize/
+   └─ GCS CloudEvent → 128/256/512 resize rules + thumbs/ loop guard</pre>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="projects">
+    <div class="sec-head">
+      <div>
+        <h2>GCP Case Directory</h2>
+        <p>Every case pairs runnable Google Cloud code and Terraform IaC with unit tests that execute offline without credentials.</p>
+      </div>
+    </div>
+    <div class="grid" id="projectGrid"></div>
+  </section>
+
+  <section class="section" id="lab">
+    <div class="sec-head">
+      <div>
+        <h2>Interactive GCP Showcase Labs</h2>
+        <p>When a live Cloud Function URL is connected above, Lab 00 sends real HTTP requests to <span class="mono">register-user</span> and polls Firestore until <span class="mono">send-welcome</span> flips the document to <span class="mono">welcomed</span>. Otherwise, all three labs execute faithful browser simulations.</p>
+      </div>
+    </div>
+
+    <div class="lab-tabs" role="tablist">
+      <button class="lab-tab active" type="button" role="tab" aria-selected="true" data-lab="reg">00 · Cloud Functions Async Register (Live-Ready)</button>
+      <button class="lab-tab" type="button" role="tab" aria-selected="false" data-lab="tf">01 · Terraform Cloud Run &amp; IAM Inspector</button>
+      <button class="lab-tab" type="button" role="tab" aria-selected="false" data-lab="resize">02 · GCS ImageResize Rules &amp; Path Tester</button>
+    </div>
+
+    <!-- LAB 1: Cloud Functions AsyncUserRegisterApi -->
+    <div class="lab-panel" id="lab-reg">
+      <div class="lab-head">
+        <strong>00 - CloudFunctions-AsyncUserRegisterApi · HTTP (202) + Pub/Sub + Firestore</strong>
+        <span id="regTransportLabel">Mode: Browser Sandbox (set ?api=URL for live GCP)</span>
+      </div>
+      <div class="lab-body">
+        <div class="flow-wrap">
+          <svg class="flow-svg" viewBox="0 0 880 120" role="img" aria-label="GCP Cloud Functions Async Register Flow">
+            <path id="gcp-e1" class="edge" d="M168 60 L226 60"/>
+            <path id="gcp-e2" class="edge" d="M406 60 L464 60"/>
+            <path id="gcp-e3" class="edge" d="M644 60 L702 60"/>
+            <g transform="translate(10,20)">
+              <rect id="gcp-n1" class="node-box" width="158" height="80" rx="12"/>
+              <text x="14" y="32" class="node-title">register-user Fn</text>
+              <text x="14" y="51" class="node-sub">POST / (202)</text>
+              <text x="14" y="66" class="node-sub">409 on duplicate</text>
+            </g>
+            <g transform="translate(226,20)">
+              <rect id="gcp-n2" class="node-box" width="180" height="80" rx="12"/>
+              <text x="14" y="32" class="node-title">Firestore: users/</text>
+              <text x="14" y="51" class="node-sub">doc_id = email</text>
+              <text x="14" y="66" class="node-sub">status: pending</text>
+            </g>
+            <g transform="translate(464,20)">
+              <rect id="gcp-n3" class="node-box" width="180" height="80" rx="12"/>
+              <text x="14" y="32" class="node-title">Pub/Sub Topic</text>
+              <text x="14" y="51" class="node-sub">user-registered</text>
+              <text x="14" y="66" class="node-sub">At-least-once event</text>
+            </g>
+            <g transform="translate(702,20)">
+              <rect id="gcp-n4" class="node-box" width="168" height="80" rx="12"/>
+              <text x="14" y="32" class="node-title">send-welcome Fn</text>
+              <text x="14" y="51" class="node-sub">welcomes/msgId</text>
+              <text x="14" y="66" class="node-sub">status: welcomed</text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="lab-grid">
+          <div class="form-box">
+            <div class="field"><label for="gcpName">Name</label><input id="gcpName" value="Jordan Taylor"></div>
+            <div class="field"><label for="gcpEmail">Email (used as Firestore document ID)</label><input id="gcpEmail" value="jordan.taylor@example.com"></div>
+            <div class="two-fields">
+              <button class="btn primary" type="button" id="gcpSubmitBtn">▶ POST Signup (202)</button>
+              <button class="btn" type="button" id="gcpStatusBtn">↻ Poll GET ?email=</button>
+            </div>
+            <p style="font-size:13px;color:var(--muted);margin:12px 0 0">Re-submitting the same email tests the duplicate guard (<span class="mono">409 Conflict</span>). In live mode, <span class="mono">GET /?email=...</span> polls Firestore until <span class="mono">send-welcome</span> marks the user <span class="mono">welcomed</span>.</p>
+          </div>
+          <div class="console-box">
+            <div class="console-head"><span>CLOUD FUNCTIONS &amp; FIRESTORE TRACE</span><span id="gcpRegStatus" class="log-dim">Ready</span></div>
+            <div class="console-log" id="gcpRegLog">Submit a registration to trace POST (202) → Firestore pending → Pub/Sub → send-welcome → welcomed.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- LAB 2: Terraform EventDriven Cloud Run + Least-Privilege IAM -->
+    <div class="lab-panel" id="lab-tf" hidden>
+      <div class="lab-head">
+        <strong>01 - Terraform-EventDriven-CloudRun · Private Worker + OIDC Push + IAM Inspector</strong>
+        <span>infra/iam.tf + cloudrun.tf + pubsub.tf</span>
+      </div>
+      <div class="lab-body">
+        <div class="flow-wrap">
+          <svg class="flow-svg" viewBox="0 0 880 175" role="img" aria-label="Terraform Cloud Run Event-Driven Architecture">
+            <path id="tf-e1" class="edge" d="M160 56 L220 56"/>
+            <path id="tf-e2" class="edge" d="M400 56 L460 56"/>
+            <path id="tf-e3" class="edge" d="M640 56 L700 56"/>
+            <path id="tf-edlq" class="edge" d="M550 96 L550 128"/>
+            <g transform="translate(10,16)">
+              <rect id="tf-n1" class="node-box" width="150" height="80" rx="12"/>
+              <text x="12" y="30" class="node-title">POST /events</text>
+              <text x="12" y="48" class="node-sub">Ingest Cloud Run</text>
+              <text x="12" y="64" class="node-sub">sa-event-ingest</text>
+            </g>
+            <g transform="translate(220,16)">
+              <rect id="tf-n2" class="node-box" width="180" height="80" rx="12"/>
+              <text x="12" y="30" class="node-title">Pub/Sub Topic</text>
+              <text x="12" y="48" class="node-sub">order-events</text>
+              <text x="12" y="64" class="node-sub">Topic-scoped IAM</text>
+            </g>
+            <g transform="translate(460,16)">
+              <rect id="tf-n3" class="node-box" width="180" height="80" rx="12"/>
+              <text x="12" y="30" class="node-title">Private Worker</text>
+              <text x="12" y="48" class="node-sub">OIDC Push Token</text>
+              <text x="12" y="64" class="node-sub">INGRESS_INTERNAL_LB</text>
+            </g>
+            <g transform="translate(700,16)">
+              <rect id="tf-n4" class="node-box" width="170" height="80" rx="12"/>
+              <text x="12" y="30" class="node-title">Firestore Native</text>
+              <text x="12" y="48" class="node-sub">doc.create(event_id)</text>
+              <text x="12" y="64" class="node-sub">AlreadyExists → 204</text>
+            </g>
+            <g transform="translate(455,128)">
+              <rect id="tf-dlq" class="node-box" width="190" height="40" rx="10"/>
+              <text x="16" y="24" class="node-title">order-events-dlq (5 retries)</text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="lab-grid">
+          <div class="form-box">
+            <div class="two-fields">
+              <div class="field"><label for="tfEventId">Event ID (try duplicate!)</label><input id="tfEventId" value="evt-order-2026-01"></div>
+              <div class="field">
+                <label for="tfEventType">Event Type</label>
+                <select id="tfEventType">
+                  <option value="order.created">order.created</option>
+                  <option value="invoice.paid">invoice.paid</option>
+                  <option value="poison.malformed">Simulate Poison Payload (400)</option>
+                </select>
+              </div>
+            </div>
+            <div class="two-fields">
+              <button class="btn primary" type="button" id="tfRunBtn">▶ Send POST /events</button>
+              <button class="btn" type="button" id="tfDupBtn">↻ Redeliver Same Event</button>
+            </div>
+            <div class="iam-grid" id="iamGrid">
+              <button class="iam-card active" type="button" data-sa="ingest"><strong>sa-event-ingest</strong><span>roles/pubsub.publisher (topic-only)</span></button>
+              <button class="iam-card" type="button" data-sa="worker"><strong>sa-event-worker</strong><span>roles/datastore.user + logWriter</span></button>
+              <button class="iam-card" type="button" data-sa="invoker"><strong>sa-pubsub-invoker</strong><span>roles/run.invoker (worker-only)</span></button>
+            </div>
+          </div>
+
+          <div class="console-box">
+            <div class="console-head"><span>CLOUD RUN + IAM TRACE</span><span id="tfStatus" class="log-dim">Inspecting sa-event-ingest</span></div>
+            <div class="console-log" id="tfLog">Click any Service Account card on the left to inspect its Terraform least-privilege boundary, or send an event to trace OIDC push + idempotent Firestore create().</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- LAB 3: GCS Image Resize Rules -->
+    <div class="lab-panel" id="lab-resize" hidden>
+      <div class="lab-head">
+        <strong>02 - CloudFunctions-ImageResize · GCS CloudEvent Guard &amp; Path Rules</strong>
+        <span>Mirrors resize.py (10 MiB limit · JPEG/PNG/WebP · thumbs/ anti-recursion)</span>
+      </div>
+      <div class="lab-body">
+        <div class="lab-grid">
+          <div class="form-box">
+            <div class="field"><label for="gcsKey">Uploaded Object Key (<span class="mono">data.name</span>)</label><input id="gcsKey" value="uploads/cafe/menu-special.jpg"></div>
+            <div class="two-fields">
+              <div class="field">
+                <label for="gcsMime">Content Type</label>
+                <select id="gcsMime">
+                  <option value="image/jpeg">image/jpeg</option>
+                  <option value="image/png">image/png</option>
+                  <option value="image/webp">image/webp</option>
+                  <option value="application/pdf">application/pdf (non-image)</option>
+                </select>
+              </div>
+              <div class="field"><label for="gcsBytes">File Size (bytes)</label><input id="gcsBytes" type="number" value="2457600"></div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+              <button class="btn sm primary" type="button" id="gcsEvalBtn">▶ Evaluate CloudEvent</button>
+              <button class="btn sm" type="button" id="gcsLoopBtn">Test thumbs/ Recursion</button>
+              <button class="btn sm" type="button" id="gcsBigBtn">Test &gt;10 MiB Limit</button>
+            </div>
+          </div>
+
+          <div class="console-box">
+            <div class="console-head"><span>RESIZE.PY DECISION ENGINE</span><span id="gcsStatus" class="log-dim">Ready</span></div>
+            <div class="console-log" id="gcsLog">Evaluate a GCS object event to inspect should_process() and flattened thumbs/&lt;128|256|512&gt;/&lt;basename&gt; output keys.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="cost">
+    <div class="sec-head">
+      <div>
+        <h2>GCP Showcase Cost Control (<span class="mono">us-central1</span> Free Tier)</h2>
+        <p>Designed so Muse can deploy every showcase service into your Gemini GCP project with strict scale-to-zero limits and zero idle spend.</p>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Resource</th>
+            <th>Configured Guardrail</th>
+            <th>GCP Always-Free Allowance (<span class="mono">us-central1</span>)</th>
+            <th>Expected Monthly Bill</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Cloud Functions 2nd Gen / Cloud Run</strong></td>
+            <td><span class="mono">--min-instances=0 --max-instances=2 --memory=256Mi</span></td>
+            <td>2M requests + 180k vCPU-sec + 360k GiB-sec / month</td>
+            <td><strong>$0.00</strong> (scales to 0 when idle)</td>
+          </tr>
+          <tr>
+            <td><strong>Firestore Native</strong></td>
+            <td>1 document per signup/event, capped demo entries</td>
+            <td>1 GiB storage + 50,000 reads + 20,000 writes / day</td>
+            <td><strong>$0.00</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Cloud Pub/Sub</strong></td>
+            <td>Minimal payload (<span class="mono">email</span> + <span class="mono">name</span>) + DLQ cap</td>
+            <td>10 GiB messages / month</td>
+            <td><strong>$0.00</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Artifact Registry</strong></td>
+            <td>Cleanup policy: keep last 3 tags only</td>
+            <td>0.5 GB storage free</td>
+            <td><strong>$0.00</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section" id="add">
+    <div class="ext-box">
+      <div>
+        <h2 class="serif" style="margin:0;font-size:26px">One script to deploy or tear down on GCP</h2>
+        <p>Run <span class="mono">GCP_PROJECT_ID=&lt;gemini-project&gt; ./showcase-deploy/deploy-showcase.sh</span> to go live in ~2 minutes, and <span class="mono">teardown-showcase.sh</span> to clean up anytime.</p>
+      </div>
+      <a class="btn primary" href="https://github.com/Allen5288/GCP-Apps-Collection/tree/main/showcase-deploy" target="_blank" rel="noopener">Open Deploy Scripts ↗</a>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <strong>Explore all 8 collection showcases</strong>
+    <div class="switcher">
+      <a href="https://allen5288.github.io/">← Main Portfolio</a>
+      <a href="https://allen5288.github.io/AI-Apps-Collection/">AI &amp; RAG</a>
+      <a href="https://allen5288.github.io/AWS-Apps-Collection/">AWS</a>
+      <a href="https://allen5288.github.io/Azure-Apps-Collection/">Azure</a>
+      <a class="current" href="https://allen5288.github.io/GCP-Apps-Collection/">GCP</a>
+      <a href="https://allen5288.github.io/NodeJS-Apps-Collection/">Node.js</a>
+      <a href="https://allen5288.github.io/Python-Apps-Collection/">Python</a>
+      <a href="https://allen5288.github.io/React-Apps-Collection/">React</a>
+      <a href="https://allen5288.github.io/Devops-Apps-Collection/">DevOps</a>
+    </div>
+    <div>Built by <strong>Allen Xie</strong> (Sydney, Australia) · Source code at <a href="https://github.com/Allen5288/GCP-Apps-Collection" target="_blank" rel="noopener">github.com/Allen5288/GCP-Apps-Collection</a></div>
+  </div>
+</footer>
+
+<script>
+const SHOWCASE_CONFIG = {
+  apiBaseUrl: ""
+};
+
+const PROJECTS = [
+  {
+    id: "cf-register",
+    category: "Cloud Functions",
+    badge: "Finished · Live-Ready",
+    badgeClass: "live",
+    title: "00 · Async User Register API (Cloud Functions 2nd Gen)",
+    summary: "Immediate 202 HTTP function writing to Firestore, publishing to Pub/Sub, and waking send-welcome asynchronously with messageId idempotency, CORS support, and safe status lookup.",
+    stack: ["Python 3.12", "Cloud Functions v2", "Firestore", "Pub/Sub"],
+    path: "00 - CloudFunctions-AsyncUserRegisterApi/",
+    labTarget: "reg"
+  },
+  {
+    id: "tf-cloudrun",
+    category: "Terraform + Cloud Run",
+    badge: "Least-Privilege IaC",
+    badgeClass: "gcp",
+    title: "01 · Event-Driven Cloud Run with Dedicated Service Accounts",
+    summary: "Terraform-provisioned Ingest + Private Worker Cloud Run v2 pipeline connected via Pub/Sub OIDC Push, Dead-Letter Queue (5 retries), and Firestore create() idempotency.",
+    stack: ["Terraform", "Cloud Run v2", "OIDC Push", "Pub/Sub DLQ"],
+    path: "01 - Terraform-EventDriven-CloudRun/",
+    labTarget: "tf"
+  },
+  {
+    id: "gcs-resize",
+    category: "Storage CloudEvent",
+    badge: "Active Daily Case (Day 1/5)",
+    badgeClass: "gcp",
+    title: "02 · GCS Image Resize Pipeline (128 / 256 / 512 px)",
+    summary: "Cloud Storage bucket trigger enforcing MIME, 10 MiB ceiling, and thumbs/ anti-recursion guards in pure Python (31 offline unit tests).",
+    stack: ["GCS Trigger", "CloudEvent", "Pure Python Rules", "pytest"],
+    path: "02 - CloudFunctions-ImageResize/",
+    labTarget: "resize"
+  }
+];
+
+const SA_DETAILS = {
+  ingest: [
+    "Service Account: sa-event-ingest-dev",
+    "Roles granted in infra/iam.tf:",
+    "  • roles/pubsub.publisher (SCOPED ONLY to topics/order-events)",
+    "  • roles/logging.logWriter",
+    "Denied:",
+    "  • Cannot read/write Firestore by default",
+    "  • Cannot invoke private worker Cloud Run service",
+    "  • Never uses Default Compute Engine SA"
+  ],
+  worker: [
+    "Service Account: sa-event-worker-dev",
+    "Cloud Run Ingress: INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER",
+    "Roles granted in infra/iam.tf:",
+    "  • roles/datastore.user (writes processed_events/)",
+    "  • roles/logging.logWriter",
+    "Denied:",
+    "  • Unauthenticated HTTP calls blocked at Cloud Run IAM",
+    "  • Cannot publish back to Pub/Sub topics"
+  ],
+  invoker: [
+    "Service Account: sa-pubsub-invoker-dev",
+    "Purpose: Signs OIDC push token on every Pub/Sub delivery",
+    "Roles granted in infra/iam.tf:",
+    "  • roles/run.invoker (SCOPED ONLY to event-worker-dev)",
+    "DLQ Wiring:",
+    "  • After 5 failed exponential-backoff attempts, Pub/Sub forwards",
+    "    the message to order-events-dlq instead of looping forever"
+  ]
+};
+
+let activeApiUrl = "";
+const sandboxUsers = new Map();
+const sandboxEvents = new Map();
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+}
+
+function renderProjects() {
+  document.getElementById("projCount").textContent = PROJECTS.length;
+  document.getElementById("projectGrid").innerHTML = PROJECTS.map((p) => `
+    <article class="card">
+      <div class="card-top">
+        <span class="tag">${esc(p.category)}</span>
+        <span class="tag ${esc(p.badgeClass)}">${esc(p.badge)}</span>
+      </div>
+      <h3>${esc(p.title)}</h3>
+      <p>${esc(p.summary)}</p>
+      <div class="stack">${p.stack.map((s) => `<span class="chip">${esc(s)}</span>`).join("")}</div>
+      <div class="path">${esc(p.path)}</div>
+      <div class="card-foot">
+        <button class="btn primary sm" type="button" data-open-lab="${esc(p.labTarget)}">Open Lab ↓</button>
+        <a class="btn sm" href="https://github.com/Allen5288/GCP-Apps-Collection/tree/main/${encodeURIComponent(p.path.replace(/\/$/, ""))}" target="_blank" rel="noopener">Code ↗</a>
+      </div>
+    </article>
+  `).join("");
+  document.querySelectorAll("[data-open-lab]").forEach((b) => {
+    b.addEventListener("click", () => {
+      switchLab(b.getAttribute("data-open-lab"));
+      document.getElementById("lab").scrollIntoView({ behavior: "smooth" });
+    });
+  });
+}
+
+function switchLab(id) {
+  document.querySelectorAll(".lab-tab").forEach((t) => {
+    const on = t.getAttribute("data-lab") === id;
+    t.classList.toggle("active", on);
+    t.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  ["reg", "tf", "resize"].forEach((k) => {
+    document.getElementById("lab-" + k).hidden = k !== id;
+  });
+}
+
+function resetNodes(ids) {
+  ids.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove("active", "warn", "err");
+  });
+}
+
+function logLine(box, cls, text) {
+  const d = document.createElement("div");
+  d.className = cls;
+  d.textContent = text;
+  box.appendChild(d);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function connectLiveUrl(rawUrl) {
+  const url = (rawUrl || "").trim().replace(/\/+$/, "");
+  const badge = document.getElementById("gcpModeBadge");
+  const hint = document.getElementById("gcpModeHint");
+  const label = document.getElementById("regTransportLabel");
+  if (!url) return;
+  try {
+    const resp = await fetch(url + "/health");
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    activeApiUrl = url;
+    badge.textContent = "Live on GCP (us-central1)";
+    badge.classList.add("live");
+    hint.textContent = "Connected to " + url;
+    label.textContent = "Mode: LIVE GCP Cloud Function (" + url + ")";
+  } catch (err) {
+    activeApiUrl = "";
+    badge.textContent = "Sandbox Mode (Fallback)";
+    badge.classList.remove("live");
+    hint.textContent = "Could not reach " + url + " (" + err.message + ") — running browser sandbox.";
+    label.textContent = "Mode: Browser Sandbox";
+  }
+}
+
+/* Lab 1: Live or Sandbox register-user */
+async function submitGcpRegister() {
+  const name = (document.getElementById("gcpName").value || "").trim();
+  const email = (document.getElementById("gcpEmail").value || "").trim().toLowerCase();
+  const log = document.getElementById("gcpRegLog");
+  const status = document.getElementById("gcpRegStatus");
+  resetNodes(["gcp-n1", "gcp-n2", "gcp-n3", "gcp-n4", "gcp-e1", "gcp-e2", "gcp-e3"]);
+  log.innerHTML = "";
+  document.getElementById("gcp-n1").classList.add("active");
+
+  if (activeApiUrl) {
+    status.textContent = "Calling GCP...";
+    logLine(log, "log-dim", `→ fetch POST ${activeApiUrl}/ { name: "${name}", email: "${email}" }`);
+    try {
+      const res = await fetch(activeApiUrl + "/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, email })
+      });
+      const data = await res.json();
+      status.textContent = "HTTP " + res.status;
+      if (res.status === 202) {
+        document.getElementById("gcp-e1").classList.add("active");
+        document.getElementById("gcp-n2").classList.add("active");
+        document.getElementById("gcp-e2").classList.add("active");
+        document.getElementById("gcp-n3").classList.add("active");
+        logLine(log, "log-ok", `← HTTP 202 ${JSON.stringify(data)}`);
+        setTimeout(() => pollGcpStatus(), 1100);
+      } else {
+        document.getElementById("gcp-n1").classList.add(res.status === 409 ? "warn" : "err");
+        logLine(log, res.status === 409 ? "log-warn" : "log-err", `← HTTP ${res.status} ${JSON.stringify(data)}`);
+      }
+      return;
+    } catch (e) {
+      logLine(log, "log-warn", `Live fetch failed (${e.message}), showing sandbox behavior...`);
+    }
+  }
+
+  // Sandbox mode matching main.py line-for-line
+  logLine(log, "log-dim", `→ POST / { name: "${name}", email: "${email}" }`);
+  if (!name) {
+    document.getElementById("gcp-n1").classList.add("err");
+    status.textContent = "400 Bad Request";
+    logLine(log, "log-err", `← HTTP 400 { "error": "name is required" }`);
+    return;
+  }
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+    document.getElementById("gcp-n1").classList.add("err");
+    status.textContent = "400 Bad Request";
+    logLine(log, "log-err", `← HTTP 400 { "error": "a valid email is required" }`);
+    return;
+  }
+  if (sandboxUsers.has(email)) {
+    document.getElementById("gcp-n1").classList.add("warn");
+    document.getElementById("gcp-e1").classList.add("active");
+    document.getElementById("gcp-n2").classList.add("warn");
+    status.textContent = "409 Conflict";
+    logLine(log, "log-warn", `← HTTP 409 { "error": "email already registered" } (Firestore doc_id="${email}" exists)`);
+    return;
+  }
+
+  sandboxUsers.set(email, { name, email, status: "pending" });
+  status.textContent = "202 pending";
+  document.getElementById("gcp-e1").classList.add("active");
+  document.getElementById("gcp-n2").classList.add("active");
+  logLine(log, "log-ok", `← HTTP 202 { "email": "${email}", "status": "pending" }`);
+
+  setTimeout(() => {
+    document.getElementById("gcp-e2").classList.add("active");
+    document.getElementById("gcp-n3").classList.add("active");
+    logLine(log, "log-ok", `Pub/Sub published to user-registered topic`);
+  }, 350);
+
+  setTimeout(() => {
+    sandboxUsers.set(email, { name, email, status: "welcomed" });
+    document.getElementById("gcp-e3").classList.add("active");
+    document.getElementById("gcp-n4").classList.add("active");
+    status.textContent = "welcomed";
+    logLine(log, "log-ok", `send-welcome CloudEvent processed → Firestore users/${email} status: "welcomed"`);
+  }, 800);
+}
+
+async function pollGcpStatus() {
+  const email = (document.getElementById("gcpEmail").value || "").trim().toLowerCase();
+  const log = document.getElementById("gcpRegLog");
+  const status = document.getElementById("gcpRegStatus");
+  if (activeApiUrl) {
+    const res = await fetch(`${activeApiUrl}/?email=${encodeURIComponent(email)}`);
+    const data = await res.json();
+    status.textContent = `Status: ${data.status || res.status}`;
+    if (data.status === "welcomed") {
+      document.getElementById("gcp-e3").classList.add("active");
+      document.getElementById("gcp-n4").classList.add("active");
+    }
+    logLine(log, "log-ok", `GET /?email=${email} → ${res.status} ${JSON.stringify(data)}`);
+    return;
+  }
+  const rec = sandboxUsers.get(email);
+  if (!rec) {
+    status.textContent = "404 Not Found";
+    logLine(log, "log-err", `GET /?email=${email} → 404 { "error": "user not found" }`);
+    return;
+  }
+  status.textContent = `Status: ${rec.status}`;
+  logLine(log, "log-ok", `GET /?email=${email} → 200 ${JSON.stringify({ email: rec.email, status: rec.status })}`);
+}
+
+/* Lab 2: Terraform Cloud Run + IAM */
+function runTerraformEvent(isDup) {
+  const eventId = (document.getElementById("tfEventId").value || "evt-1").trim();
+  const eventType = document.getElementById("tfEventType").value;
+  const log = document.getElementById("tfLog");
+  const status = document.getElementById("tfStatus");
+  resetNodes(["tf-n1", "tf-n2", "tf-n3", "tf-n4", "tf-dlq", "tf-e1", "tf-e2", "tf-e3", "tf-edlq"]);
+  log.innerHTML = "";
+
+  document.getElementById("tf-n1").classList.add("active");
+  logLine(log, "log-dim", `→ POST /events { event_id: "${eventId}", event_type: "${eventType}" }`);
+
+  if (eventType === "poison.malformed") {
+    document.getElementById("tf-e1").classList.add("active");
+    document.getElementById("tf-n2").classList.add("active");
+    document.getElementById("tf-e2").classList.add("active");
+    document.getElementById("tf-n3").classList.add("err");
+    document.getElementById("tf-edlq").classList.add("err");
+    document.getElementById("tf-dlq").classList.add("err");
+    status.textContent = "400 → DLQ guard";
+    logLine(log, "log-err", `worker returned 400 Bad Request on malformed payload — Pub/Sub stops looping and isolates in order-events-dlq after 5 attempts.`);
+    return;
+  }
+
+  document.getElementById("tf-e1").classList.add("active");
+  document.getElementById("tf-n2").classList.add("active");
+  logLine(log, "log-ok", `← Ingest returned HTTP 202 Accepted (published to order-events)`);
+
+  setTimeout(() => {
+    document.getElementById("tf-e2").classList.add("active");
+    document.getElementById("tf-n3").classList.add("active");
+    logLine(log, "log-ok", `Pub/Sub OIDC Push (sa-pubsub-invoker) authenticated to private worker`);
+    document.getElementById("tf-e3").classList.add("active");
+
+    if (sandboxEvents.has(eventId) || (isDup && sandboxEvents.has(eventId))) {
+      document.getElementById("tf-n4").classList.add("warn");
+      status.textContent = "204 AlreadyExists (Idempotent)";
+      logLine(log, "log-warn", `Firestore doc_ref.create("${eventId}") raised AlreadyExists → worker safely returned 204 (zero duplicate write).`);
+    } else {
+      sandboxEvents.set(eventId, { eventType, processedAt: new Date().toISOString() });
+      document.getElementById("tf-n4").classList.add("active");
+      status.textContent = "204 Processed";
+      logLine(log, "log-ok", `Firestore doc_ref.create("${eventId}") succeeded → worker returned 204 No Content.`);
+    }
+  }, 350);
+}
+
+/* Lab 3: GCS ImageResize pure rules */
+function evaluateGcsEvent() {
+  const name = (document.getElementById("gcsKey").value || "").trim();
+  const mime = document.getElementById("gcsMime").value;
+  const size = Number(document.getElementById("gcsBytes").value);
+  const log = document.getElementById("gcsLog");
+  const status = document.getElementById("gcsStatus");
+  log.innerHTML = "";
+
+  const ev = (!name || Number.isNaN(size)) ? null : { bucket: "demo-bucket", name, content_type: mime, size };
+  const allowed = new Set(["image/jpeg", "image/png", "image/webp"]);
+  const MAX_BYTES = 10 * 1024 * 1024;
+
+  let ok = true;
+  let reason = "";
+  if (!ev) { ok = false; reason = "malformed-event"; }
+  else if (ev.name.startsWith("thumbs/") || ev.name === "thumbs") { ok = false; reason = "already-a-thumbnail"; }
+  else if (!allowed.has(ev.content_type)) { ok = false; reason = "not-an-image"; }
+  else if (ev.size <= 0) { ok = false; reason = "empty-file"; }
+  else if (ev.size > MAX_BYTES) { ok = false; reason = "source-too-large"; }
+
+  logLine(log, "log-dim", `CloudEvent: { bucket: "demo-bucket", name: "${name}", contentType: "${mime}", size: ${size} }`);
+  if (!ok) {
+    status.textContent = "Skipped: " + reason;
+    logLine(log, "log-warn", `should_process() -> (False, "${reason}") — logged & skipped cleanly (no retry loop!)`);
+    return;
+  }
+
+  const base = name.replace(/\/+$/, "").split("/").pop();
+  status.textContent = "Due → 3 outputs";
+  logLine(log, "log-ok", `should_process() -> (True, "")`);
+  [128, 256, 512].forEach((sz) => {
+    logLine(log, "log-ok", `  output_key("${name}", ${sz}) -> "thumbs/${sz}/${base}"`);
+  });
+}
+
+document.querySelectorAll(".lab-tab").forEach((t) => t.addEventListener("click", () => switchLab(t.getAttribute("data-lab"))));
+document.getElementById("connectGcpBtn").addEventListener("click", () => connectLiveUrl(document.getElementById("gcpApiInput").value));
+document.getElementById("gcpSubmitBtn").addEventListener("click", submitGcpRegister);
+document.getElementById("gcpStatusBtn").addEventListener("click", pollGcpStatus);
+
+document.getElementById("tfRunBtn").addEventListener("click", () => runTerraformEvent(false));
+document.getElementById("tfDupBtn").addEventListener("click", () => runTerraformEvent(true));
+document.getElementById("iamGrid").addEventListener("click", (e) => {
+  const card = e.target.closest(".iam-card");
+  if (!card) return;
+  document.querySelectorAll(".iam-card").forEach((c) => c.classList.remove("active"));
+  card.classList.add("active");
+  const sa = card.getAttribute("data-sa");
+  document.getElementById("tfStatus").textContent = "Inspecting sa-" + sa;
+  const log = document.getElementById("tfLog");
+  log.innerHTML = "";
+  SA_DETAILS[sa].forEach((line) => logLine(log, "log-ok", line));
+});
+
+document.getElementById("gcsEvalBtn").addEventListener("click", evaluateGcsEvent);
+document.getElementById("gcsLoopBtn").addEventListener("click", () => {
+  document.getElementById("gcsKey").value = "thumbs/128/menu-special.jpg";
+  evaluateGcsEvent();
+});
+document.getElementById("gcsBigBtn").addEventListener("click", () => {
+  document.getElementById("gcsKey").value = "uploads/raw-camera.png";
+  document.getElementById("gcsMime").value = "image/png";
+  document.getElementById("gcsBytes").value = String(14 * 1024 * 1024);
+  evaluateGcsEvent();
+});
+
+const urlApiParam = new URLSearchParams(window.location.search).get("api") || SHOWCASE_CONFIG.apiBaseUrl;
+if (urlApiParam) {
+  document.getElementById("gcpApiInput").value = urlApiParam;
+  connectLiveUrl(urlApiParam);
+}
+
+renderProjects();
+</script>
+</body>
+</html>

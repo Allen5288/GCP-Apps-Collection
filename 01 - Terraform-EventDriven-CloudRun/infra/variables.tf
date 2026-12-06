@@ -4,9 +4,9 @@ variable "project_id" {
 }
 
 variable "region" {
-  description = "GCP region for Cloud Run and Firestore."
+  description = "GCP region for Cloud Run and Firestore (us-central1 aligns with GCP Always-Free Tier)."
   type        = string
-  default     = "us-west2"
+  default     = "us-central1"
 }
 
 variable "environment" {

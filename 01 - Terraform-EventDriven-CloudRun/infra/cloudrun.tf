@@ -9,7 +9,7 @@ resource "google_cloud_run_v2_service" "ingest" {
 
     scaling {
       min_instance_count = 0
-      max_instance_count = 5
+      max_instance_count = 2
     }
 
     containers {
@@ -47,7 +47,7 @@ resource "google_cloud_run_v2_service" "worker" {
 
     scaling {
       min_instance_count = 0
-      max_instance_count = 5
+      max_instance_count = 2
     }
 
     containers {

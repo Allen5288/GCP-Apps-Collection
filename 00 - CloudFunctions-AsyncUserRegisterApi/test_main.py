@@ -119,9 +119,12 @@ class FakePublisher:
 class FakeRequest:
     """The part of the Functions Framework request main uses."""
 
-    def __init__(self, method="POST", body=None):
+    def __init__(self, method="POST", body=None, headers=None, path="/", args=None):
         self.method = method
         self._body = body
+        self.headers = headers or {}
+        self.path = path
+        self.args = args or {}
 
     def get_json(self, silent=True):
         if isinstance(self._body, Exception):
@@ -220,3 +223,35 @@ def test_a_retry_after_a_network_cut_cannot_duplicate(fakes):
     assert _call({"name": "Norah", "email": "norah@example.com"})[0] == 409
     assert len(db._collections["users"]) == 1
     assert len(publisher.published) == 1
+
+
+def test_options_cors_preflight_returns_204(fakes):
+    body, status, headers = main.register_user(
+        FakeRequest(method="OPTIONS", headers={"Origin": "https://allen5288.github.io"})
+    )
+    assert status == 204
+    assert body == ""
+    assert headers["Access-Control-Allow-Origin"] == "https://allen5288.github.io"
+
+
+def test_status_lookup_by_email_and_health(fakes):
+    _db, _pub = fakes
+    _call({"name": "Norah", "email": "norah@example.com"})
+
+    payload, status, _h = main.register_user(
+        FakeRequest(method="GET", args={"email": "norah@example.com"})
+    )
+    assert status == 200
+    assert json.loads(payload) == {"email": "norah@example.com", "status": "pending"}
+
+    payload_missing, status_missing, _h = main.register_user(
+        FakeRequest(method="GET", args={"email": "missing@example.com"})
+    )
+    assert status_missing == 404
+    assert json.loads(payload_missing) == {"error": "user not found"}
+
+    payload_health, status_health, _h = main.register_user(
+        FakeRequest(method="GET", path="/health")
+    )
+    assert status_health == 200
+    assert json.loads(payload_health)["status"] == "ok"

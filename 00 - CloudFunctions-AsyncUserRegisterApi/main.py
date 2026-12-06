@@ -48,29 +48,80 @@ _topic_path = _publisher.topic_path(PROJECT, TOPIC) if PROJECT else None
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
-def _error(message, status):
-    return json.dumps({"error": message}), status, {"Content-Type": "application/json"}
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("ALLOWED_ORIGINS", "https://allen5288.github.io").split(",")
+    if o.strip()
+]
+
+
+def _cors_headers(request):
+    req_headers = getattr(request, "headers", None) or {}
+    origin = req_headers.get("Origin") or req_headers.get("origin") or ""
+    allowed = ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "https://allen5288.github.io"
+    if origin in ALLOWED_ORIGINS or origin.startswith("http://localhost:") or origin.startswith("http://127.0.0.1:"):
+        allowed = origin
+    return {
+        "Access-Control-Allow-Origin": allowed,
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Max-Age": "3600",
+        "Vary": "Origin",
+    }
+
+
+def _json_response(payload, status, request):
+    headers = {"Content-Type": "application/json"}
+    headers.update(_cors_headers(request))
+    return json.dumps(payload), status, headers
+
+
+def _error(message, status, request=None):
+    return _json_response({"error": message}, status, request)
 
 
 @functions_framework.http
 def register_user(request):
     """HTTP entry point. Returns (body, status, headers)."""
+    if request.method == "OPTIONS":
+        return "", 204, _cors_headers(request)
+
+    req_path = getattr(request, "path", "") or ""
+    req_args = getattr(request, "args", None) or {}
+
+    if request.method == "GET" and req_path.rstrip("/") == "/health":
+        return _json_response({"status": "ok", "service": "register-user"}, 200, request)
+
+    if request.method == "GET" and "email" in req_args:
+        lookup_email = (req_args.get("email") or "").strip().lower()
+        if not EMAIL_RE.match(lookup_email):
+            return _error("a valid email is required", 400, request)
+        snap = _db.collection(COLLECTION).document(lookup_email).get()
+        if not snap.exists:
+            return _error("user not found", 404, request)
+        data = snap.to_dict() or {}
+        return _json_response(
+            {"email": lookup_email, "status": data.get("status", "pending")},
+            200,
+            request,
+        )
+
     if request.method != "POST":
-        return _error("method not allowed — use POST", 405)
+        return _error("method not allowed — use POST", 405, request)
 
     try:
         body = request.get_json(silent=True)
     except Exception:
         body = None
     if not isinstance(body, dict):
-        return _error("body must be valid JSON", 400)
+        return _error("body must be valid JSON", 400, request)
 
     name = (body.get("name") or "").strip()
     email = (body.get("email") or "").strip().lower()
     if not name:
-        return _error("name is required", 400)
+        return _error("name is required", 400, request)
     if not EMAIL_RE.match(email):
-        return _error("a valid email is required", 400)
+        return _error("a valid email is required", 400, request)
 
     # Firestore document id = the email. That makes a duplicate
     # signup the same document, not a second user — the same
@@ -82,7 +133,7 @@ def register_user(request):
     # not change that, it only reads the result.
     doc_ref = _db.collection(COLLECTION).document(email)
     if doc_ref.get().exists:
-        return _error("email already registered", 409)
+        return _error("email already registered", 409, request)
     doc_ref.set({"name": name, "email": email, "status": "pending"})
 
     # The event carries the minimum the subscriber needs — the
@@ -94,11 +145,7 @@ def register_user(request):
         json.dumps({"email": email, "name": name}).encode("utf-8"),
     )
 
-    return (
-        json.dumps({"email": email, "status": "pending"}),
-        202,
-        {"Content-Type": "application/json"},
-    )
+    return _json_response({"email": email, "status": "pending"}, 202, request)
 
 
 def _decode_message(cloud_event):
