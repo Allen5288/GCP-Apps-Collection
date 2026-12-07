@@ -7,12 +7,17 @@ needs small images, and generating them by hand does not scale — so
 the upload itself is the trigger, and the thumbnails appear without
 anyone asking for them.
 
-Commit 2 (this commit) is the real resize: the handler downloads
-the original, resizes it with Pillow to ``resize.TARGET_SIZES``,
-and uploads each thumbnail. The storage side is behind a small
-seam — ``StorageClient`` with ``download`` / ``upload`` — so the
-handler never imports ``google.cloud.storage`` at module level and
-never needs credentials to be tested: ``LocalStorage`` is a
+Commit 2 is the real resize: the handler downloads the original,
+resizes it with Pillow to ``resize.TARGET_SIZES``, and uploads each
+thumbnail. Commit 3 (this commit) is the poison-file handling: a
+file Pillow cannot read is quarantined — copied to
+``quarantine/<basename>`` with a JSON report next to it — instead
+of being retried forever, and a transient failure (download or
+upload) now raises so the event is retried instead of silently
+dropped. The storage side is behind a small seam —
+``StorageClient`` with ``download`` / ``upload`` — so the handler
+never imports ``google.cloud.storage`` at module level and never
+needs credentials to be tested: ``LocalStorage`` is a
 filesystem-backed fake (objects live at
 ``<root>/<bucket>/<blob>``) and is what the tests and local runs
 use. ``GcsStorage`` is the real client, imported lazily inside its
@@ -32,6 +37,7 @@ from pathlib import Path
 
 import functions_framework
 
+import quarantine
 import resize
 
 logger = logging.getLogger(__name__)
@@ -131,21 +137,88 @@ def _default_storage():
     return GcsStorage()
 
 
+def _quarantine(storage, event, source_bytes, exc):
+    """Quarantine a poison file and report it.
+
+    A permanent failure: the bytes will never resize, so retrying
+    is pointless and raising would loop forever. Copy the original
+    to ``quarantine/<basename>`` and write a JSON report next to
+    it, then return a result with ``status: "quarantined"`` instead
+    of raising. The original is left in place on purpose: deleting
+    a user's upload is destructive, and the cafe may want to
+    re-upload a fixed version. If the quarantine upload itself
+    fails, that is transient — raise, so the event is retried and
+    quarantine is attempted again (same keys, so the retry is
+    idempotent).
+    """
+    qkey = quarantine.quarantine_key(event["name"])
+    report = quarantine.build_report(
+        event, "unreadable-image", str(exc), qkey
+    )
+    try:
+        storage.upload(
+            event["bucket"],
+            qkey,
+            source_bytes,
+            event["content_type"] or "application/octet-stream",
+        )
+        storage.upload(
+            event["bucket"],
+            report["report_key"],
+            quarantine.report_json(report).encode("utf-8"),
+            "application/json",
+        )
+    except Exception as upload_exc:
+        logger.error(
+            "resize_image: quarantine upload failed for %s/%s: %s",
+            event["bucket"],
+            event["name"],
+            upload_exc,
+        )
+        raise
+    logger.error(
+        "resize_image: cannot resize %s/%s (%s); quarantined as %s",
+        event["bucket"],
+        event["name"],
+        exc,
+        qkey,
+    )
+    return {
+        "source": event["name"],
+        "bucket": event["bucket"],
+        "status": "quarantined",
+        "quarantine_key": qkey,
+        "report_key": report["report_key"],
+        "reason": "unreadable-image",
+        "detail": str(exc),
+    }
+
+
 @functions_framework.cloud_event
 def resize_image(cloud_event, storage=None):
     """GCS-triggered entry point.
 
-    Returns a dict ``{"source", "bucket", "thumbnails": [...]}``
-    with one entry per thumbnail (``{"key", "size", "format"}``),
-    or ``None`` for a skipped event or a failed one. The return
-    value is for tests and local runs — Cloud Functions ignores it.
+    Returns a dict with ``"status": "ok"`` and one thumbnail entry
+    per size (``{"key", "size", "format"}``) on success, a dict
+    with ``"status": "quarantined"`` for a poison file, or ``None``
+    for a skipped event or a file that is gone. The return value is
+    for tests and local runs — Cloud Functions ignores it.
 
     A skipped event is logged with its reason and dropped — never
     an exception, because a poison file that crashes the function
-    is retried forever. The same applies to a download failure or
-    bytes Pillow cannot read: log the error and return ``None``.
-    (Commit 3 adds the poison-file report + quarantine; today the
-    file is simply left alone and the failure is logged.)
+    is retried forever. The same applies to a poison file: it is
+    quarantined and reported (commit 3), not raised. But a
+    *transient* failure — the download or a thumbnail upload
+    failing on a network or permissions error — now raises, so
+    Eventarc retries the event instead of silently dropping a good
+    file. That only redelivers when the function is deployed with
+    retry enabled (commit 4 wires ``--retry`` into deploy.sh);
+    without it the failed execution is still visible as an error
+    in logs and metrics instead of looking like a success. The one
+    download failure that is *not* retried is a missing object:
+    the file was deleted between trigger and download, so there is
+    nothing to resize, nothing to quarantine, and retrying will
+    not bring it back — it is logged and dropped.
     """
     event = resize.parse_event(cloud_event.data)
     ok, reason = resize.should_process(event)
@@ -156,14 +229,22 @@ def resize_image(cloud_event, storage=None):
     storage = storage or _default_storage()
     try:
         source_bytes = storage.download(event["bucket"], event["name"])
-    except Exception as exc:
+    except FileNotFoundError as exc:
         logger.error(
-            "resize_image: download failed for %s/%s: %s",
+            "resize_image: download failed for %s/%s: %s (object gone)",
             event["bucket"],
             event["name"],
             exc,
         )
         return None
+    except Exception as exc:
+        logger.error(
+            "resize_image: download failed for %s/%s: %s (will retry)",
+            event["bucket"],
+            event["name"],
+            exc,
+        )
+        raise
     thumbnails = []
     for size in resize.TARGET_SIZES:
         try:
@@ -171,20 +252,23 @@ def resize_image(cloud_event, storage=None):
                 source_bytes, size, size
             )
         except ValueError as exc:
-            logger.error(
-                "resize_image: cannot resize %s/%s: %s",
+            return _quarantine(storage, event, source_bytes, exc)
+        key = resize.output_key(event["name"], size)
+        try:
+            storage.upload(
                 event["bucket"],
-                event["name"],
+                key,
+                thumb_bytes,
+                resize.FORMAT_CONTENT_TYPES[fmt.upper()],
+            )
+        except Exception as exc:
+            logger.error(
+                "resize_image: upload failed for %s/%s: %s (will retry)",
+                event["bucket"],
+                key,
                 exc,
             )
-            return None
-        key = resize.output_key(event["name"], size)
-        storage.upload(
-            event["bucket"],
-            key,
-            thumb_bytes,
-            resize.FORMAT_CONTENT_TYPES[fmt.upper()],
-        )
+            raise
         thumbnails.append({"key": key, "size": new_size, "format": fmt})
         logger.info(
             "resize_image: wrote %s (%sx%s, %s)",
@@ -196,5 +280,6 @@ def resize_image(cloud_event, storage=None):
     return {
         "source": event["name"],
         "bucket": event["bucket"],
+        "status": "ok",
         "thumbnails": thumbnails,
     }

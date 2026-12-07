@@ -24,11 +24,20 @@ any work, and ``output_key`` raises ``ValueError`` for a ``thumbs/``
 source as well — so a direct caller that skips the check still
 cannot write a thumbnail of a thumbnail. Both guards exist on
 purpose: the first is the gate, the second is the defence in depth.
+
+The same shape guards the quarantine prefix from commit 3: a file
+already under ``quarantine/`` is rejected as
+``'already-quarantined'`` before its content type is looked at.
+That matters because the quarantined copy *is* a valid image with
+a valid content type — without this check its own upload would
+trigger the function again and re-quarantine itself forever.
 """
 
 import io
 
 from PIL import Image, ImageOps
+
+from quarantine import is_quarantined
 
 # The three sizes every image gets, in pixels on the long edge.
 TARGET_SIZES = (128, 256, 512)
@@ -112,16 +121,19 @@ def should_process(event):
 
     Returns ``(True, "")`` for a due image, or ``(False, reason)``
     with one of: ``'malformed-event'``, ``'already-a-thumbnail'``,
-    ``'not-an-image'``, ``'empty-file'``, ``'source-too-large'``.
-    The order matters: a malformed event is checked first because
-    nothing else can be decided about it, and a thumbnail is
-    rejected before its content type is looked at — a thumbnail
-    must never be re-processed whatever it is.
+    ``'already-quarantined'``, ``'not-an-image'``, ``'empty-file'``,
+    ``'source-too-large'``. The order matters: a malformed event is
+    checked first because nothing else can be decided about it, and
+    a thumbnail — or a quarantined file — is rejected before its
+    content type is looked at, because neither must ever be
+    re-processed whatever it is.
     """
     if event is None:
         return False, "malformed-event"
     if _is_thumbnail(event["name"]):
         return False, "already-a-thumbnail"
+    if is_quarantined(event["name"]):
+        return False, "already-quarantined"
     if event["content_type"] not in IMAGE_CONTENT_TYPES:
         return False, "not-an-image"
     if event["size"] == 0:
@@ -166,8 +178,8 @@ def resize_image_bytes(data, max_width, max_height, quality=DEFAULT_JPEG_QUALITY
     Raises ``ValueError`` for empty bytes, bytes that are not a
     readable image, a truncated image, an unsupported format
     (anything outside JPEG/PNG/WebP), or a non-positive max size.
-    The handler treats that as a poison file: log it and move on,
-    never crash the function.
+    The handler treats that as a poison file: log it and quarantine
+    it (commit 3), never crash the function.
     """
     if max_width <= 0 or max_height <= 0:
         raise ValueError(
