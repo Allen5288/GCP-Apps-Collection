@@ -165,22 +165,26 @@ def _request_too_large(request) -> bool:
 def _cors_headers(request):
     req_headers = getattr(request, "headers", None) or {}
     origin = req_headers.get("Origin") or req_headers.get("origin") or ""
-    allowed = ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "https://allen5288.github.io"
-    if origin in ALLOWED_ORIGINS or origin.startswith("http://localhost:") or origin.startswith("http://127.0.0.1:"):
-        allowed = origin
-    return {
-        "Access-Control-Allow-Origin": allowed,
+    headers = {
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type",
         "Access-Control-Max-Age": "3600",
         "Vary": "Origin",
     }
+    if origin and (
+        origin in ALLOWED_ORIGINS
+        or origin.startswith("http://localhost:")
+        or origin.startswith("http://127.0.0.1:")
+    ):
+        headers["Access-Control-Allow-Origin"] = origin
+    return headers
 
 
 def _json_response(payload, status, request, extra_headers=None):
     headers = {
         "Content-Type": "application/json",
         "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
         "Cache-Control": "no-store",
         "Referrer-Policy": "no-referrer",
     }

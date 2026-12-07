@@ -132,7 +132,7 @@ def _allowed_origin(req_origin):
         or req_origin.startswith("http://127.0.0.1:")
     ):
         return req_origin
-    return ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "https://allen5288.github.io"
+    return None
 
 
 @app.errorhandler(413)
@@ -143,12 +143,14 @@ def handle_payload_too_large(_err):
 @app.after_request
 def add_cors_headers(response):
     origin = _allowed_origin(request.headers.get("Origin", ""))
-    response.headers["Access-Control-Allow-Origin"] = origin
+    if origin:
+        response.headers["Access-Control-Allow-Origin"] = origin
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
     response.headers["Access-Control-Max-Age"] = "3600"
     response.headers["Vary"] = "Origin"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response

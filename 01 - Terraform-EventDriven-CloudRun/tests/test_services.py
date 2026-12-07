@@ -255,3 +255,12 @@ def test_ingest_security_and_bill_guardrails(monkeypatch):
     )
     assert quota_hit.status_code == 429
     assert fake_publisher.publish.call_count == 3
+
+    # 5) Strict CORS omits untrusted Origin & sets X-Frame-Options: DENY
+    untrusted = client.get("/healthz", headers={"Origin": "https://evil.example"})
+    assert untrusted.status_code == 200
+    assert "Access-Control-Allow-Origin" not in untrusted.headers
+    assert untrusted.headers["X-Frame-Options"] == "DENY"
+
+    trusted = client.get("/healthz", headers={"Origin": "https://allen5288.github.io"})
+    assert trusted.headers["Access-Control-Allow-Origin"] == "https://allen5288.github.io"
