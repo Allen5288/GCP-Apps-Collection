@@ -237,6 +237,7 @@ def test_options_cors_preflight_returns_204(fakes):
     assert status == 204
     assert body == ""
     assert headers["Access-Control-Allow-Origin"] == "https://allen5288.github.io"
+    assert headers["X-Frame-Options"] == "DENY"
 
 
 def test_status_lookup_by_email_and_health(fakes):

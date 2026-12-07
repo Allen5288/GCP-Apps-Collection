@@ -170,6 +170,7 @@ def _cors_headers(request):
         "Access-Control-Allow-Headers": "Content-Type",
         "Access-Control-Max-Age": "3600",
         "Vary": "Origin",
+        "X-Frame-Options": "DENY",
     }
     if origin and (
         origin in ALLOWED_ORIGINS
