@@ -26,6 +26,10 @@ upload to bucket  ──>  Cloud Function (2nd gen, resize_image)
                            │  parse event → should it be resized?
                            │  yes: download, resize with Pillow,
                            │       upload thumbs/128, /256, /512
+                           │  poison file: copy to quarantine/ +
+                           │       write quarantine/*.report.json
+                           │  transient failure: raise, so the
+                           │       event is retried
                            └── no: log the skip reason, return
 ```
 
@@ -33,9 +37,12 @@ One bucket holds both the originals and the thumbnails. The
 thumbnails live under `thumbs/<size>/` with a flat basename
 (`uploads/cafe/menu.jpg` → `thumbs/128/menu.jpg`), so the feed
 reads `thumbs/128/` as a flat list and never has to guess which
-subfolder a thumbnail landed in.
+subfolder a thumbnail landed in. Poison files land under
+`quarantine/` the same way (`quarantine/menu.jpg` plus its
+`quarantine/menu.jpg.report.json`), so one listing shows the bad
+file and its reason side by side.
 
-## Files (commit 2 of 5)
+## Files (commit 3 of 5)
 
 - `resize.py` — the pure rules, no GCP imports: target sizes
   (128, 256, 512), the 10 MiB source limit, the three image
@@ -44,7 +51,14 @@ subfolder a thumbnail landed in.
   commit 2 it also holds the Pillow resize itself:
   `resize_image_bytes` — aspect ratio kept, never upscaled,
   EXIF orientation honoured, JPEG quality 85, PNG stays PNG,
-  `ValueError` on bytes that are not a readable image.
+  `ValueError` on bytes that are not a readable image. From
+  commit 3, `should_process` also rejects anything already under
+  `quarantine/` as `'already-quarantined'`.
+- `quarantine.py` — the poison-file helpers, pure and stdlib-only:
+  `quarantine_key` / `report_key` (`quarantine/<basename>` and
+  `quarantine/<basename>.report.json`, refusing `thumbs/` and
+  `quarantine/` sources), `build_report` / `report_json` (source,
+  bucket, reason, detail, UTC timestamp). No GCP imports, no I/O.
 - `main.py` — the `resize_image` CloudEvent entry point. Parses
   the event, applies the rules, then downloads the original,
   resizes it to 128/256/512 and uploads the thumbnails, returning
@@ -52,14 +66,21 @@ subfolder a thumbnail landed in.
   `StorageClient` seam (`download` / `upload`): `LocalStorage`
   is a filesystem fake used by default in tests and local runs,
   `GcsStorage` is the real client, imported lazily so no test
-  ever needs credentials.
+  ever needs credentials. From commit 3: bytes Pillow cannot read
+  are quarantined (copy + JSON report, original left in place,
+  result `status: "quarantined"`) instead of crashing, and a
+  transient download/upload failure raises so the event is
+  retried — except a missing object, which is gone for good and
+  is still logged and dropped.
 - `requirements.txt` — functions-framework (pinned to the same
   version as the 00 case) + google-cloud-storage + Pillow 13.0.0
   (pinned, tested locally — see below).
-- `tests/test_resize.py` — 24 tests for the pure rules.
-- `tests/test_resize_pillow.py` — 15 tests for the Pillow resize.
-- `tests/test_main.py` — 13 tests for the handler, with fake
+- `tests/test_resize.py` — 26 tests for the pure rules.
+- `tests/test_resize_pillow.py` — 16 tests for the Pillow resize.
+- `tests/test_main.py` — 22 tests for the handler, with fake
   CloudEvents and `LocalStorage`. No GCP credentials, no network.
+- `tests/test_quarantine.py` — 11 tests for the quarantine
+  helpers. Stdlib only.
 - `.gitignore` — `__pycache__/`, `*.pyc`, `.venv/`, `.pytest_cache/`.
 - `README.md` — this file.
 
@@ -69,7 +90,7 @@ subfolder a thumbnail landed in.
 cd "02 - CloudFunctions-ImageResize"
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python -m pytest tests/ -v   # 56 tests, no GCP credentials needed
+python -m pytest tests/ -v   # 75 tests, no GCP credentials needed
 ```
 
 The handler can also be run under the Functions Framework for a
@@ -99,7 +120,10 @@ The deploy script + IAM least-privilege land in commit 4. Before
 the first deploy, enable the APIs the function needs (Cloud
 Functions, Cloud Run, Cloud Storage) and create the bucket — the
 deploy itself does not do that, and the first upload would
-trigger nothing without it.
+trigger nothing without it. Commit 4 also passes `--retry`, which
+is what makes the commit-3 transient failures redeliver: without
+it a raised error is still visible as a failed execution in logs
+and metrics, but the event is not retried.
 
 ## 2026-12-07 — Day 2: Pillow resize + GCS download/upload
 
@@ -141,6 +165,52 @@ size (three decodes for three thumbnails); at ≤10 MiB per image
 that is simpler than sharing one decoded image, and the cost
 notes in commit 5 will say so with numbers.
 
+## 2026-12-08 — Day 3: poison-file report + retries
+
+Day 2 left two loose ends, and both are about the same question:
+what happens when the function *fails*? A file Pillow cannot
+read was logged and dropped — nobody would ever see it unless
+they read the logs, and the file sat in the bucket untouched.
+A download or upload failing on a network error was also logged
+and dropped, which silently loses a good file. Both are fixed
+now, in opposite directions, because the two failures are
+opposites:
+
+- **Permanent failure → quarantine, never raise.** Bytes that
+  will never resize get copied to `quarantine/<basename>` with a
+  JSON report next to them (`quarantine/<basename>.report.json`:
+  source, bucket, reason `unreadable-image`, the error detail,
+  UTC timestamp), and the handler returns
+  `status: "quarantined"`. Raising would retry a file that can
+  never succeed — a loop. The original is left in place on
+  purpose: deleting a user's upload is destructive, and the cafe
+  may want to re-upload a fixed version. Quarantine is
+  idempotent (same keys on a retry), and a file already under
+  `quarantine/` is skipped by `should_process` — that guard is
+  load-bearing, because the quarantined copy *is* a valid image
+  with a valid content type, so without it its own upload would
+  trigger the function again and re-quarantine itself forever.
+- **Transient failure → raise, so the event retries.** A
+  download or thumbnail upload failing on a network or
+  permissions error now raises after logging, instead of
+  returning `None` and looking like a success. That only
+  redelivers when the function is deployed with retry enabled —
+  commit 4 wires `--retry` into `deploy.sh` — but even without
+  it the failed execution shows up as an error in logs and
+  metrics instead of silently dropping a good file. Uploads are
+  idempotent (same keys rewritten), so a retry finishes the
+  thumbnails the first attempt missed. The one download failure
+  that still returns `None` is a missing object: the file was
+  deleted between trigger and download, so there is nothing to
+  resize, nothing to quarantine, and retrying will not bring it
+  back.
+
+Honest limits: no real GCP project, no bucket, no real deploy —
+the retry behaviour is the handler raising, verified with a
+failing-storage fake; whether Eventarc actually redelivers
+depends on the `--retry` flag commit 4 adds, which is not
+deployed or tested against a real function yet.
+
 ## What I will add next
 
 - Commit 1 (done 2026-12-06): scaffold + pure rules — `resize.py`
@@ -152,22 +222,28 @@ notes in commit 5 will say so with numbers.
   — the handler downloads the original, resizes to 128/256/512,
   uploads the thumbnails; tests 56/56 passing with no GCP
   credentials.
-- Commit 3: poison-file report + retries — a file that fails the
-  resize is logged and quarantined instead of retried forever.
+- Commit 3 (done 2026-12-08): poison-file report + retries — a
+  file Pillow cannot read is quarantined under `quarantine/`
+  with a JSON report (original left in place), a file already
+  under `quarantine/` is skipped so it cannot re-trigger itself,
+  and transient download/upload failures raise so the event is
+  retried; 75 tests total, no GCP credentials needed (11 new
+  quarantine-helper tests, 6 new handler tests, 2 new rule
+  tests).
 - Commit 4: `deploy.sh` + IAM least-privilege (runtime service
   account: Storage Object Viewer on the source + Object Creator
-  on `thumbs/`, nothing else).
+  on `thumbs/`, nothing else) + `--retry` so transient failures
+  redeliver.
 - Commit 5: cost notes at real volume + case finished.
 
-## Case status — day 2 of 5
+## Case status — day 3 of 5
 
-The resize is real and tested: a due upload produces three
-thumbnails with the right sizes and formats, a non-image /
-empty / oversize / thumbnail upload is still skipped with a
-logged reason, and a file Pillow cannot read is logged and
-dropped instead of crashing the function. What is still missing
-is everything that touches real GCP: the deploy, the bucket, the
-IAM, and the poison-file quarantine in commit 3.
+The resize is real and tested, and failure now has two honest
+outcomes instead of one silent one: a poison file is quarantined
+with a report anyone can read from the bucket, and a transient
+failure raises so the event is retried. What is still missing is
+everything that touches real GCP: the deploy, the bucket, the
+IAM, and the `--retry` flag that makes the retry real.
 
 Honest limits: no real deploy, no bucket created, no live GCS
 upload yet — the GCS path is a seam with a local fake. The cost
