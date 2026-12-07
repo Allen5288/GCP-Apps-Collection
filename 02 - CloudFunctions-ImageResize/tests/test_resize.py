@@ -125,6 +125,30 @@ def test_thumbnail_source_rejected():
     )
 
 
+def test_quarantined_source_rejected():
+    # Commit 3: the quarantined copy is a valid image, so without
+    # this check its own upload would re-trigger the function and
+    # re-quarantine itself forever.
+    assert should_process(_event(name="quarantine/menu.jpg")) == (
+        False,
+        "already-quarantined",
+    )
+
+
+def test_quarantine_checked_before_content_type():
+    # The report object is JSON, but it is quarantined first and
+    # foremost — the prefix check runs before the content-type one.
+    assert should_process(
+        _event(
+            name="quarantine/menu.jpg.report.json",
+            content_type="application/json",
+        )
+    ) == (
+        False,
+        "already-quarantined",
+    )
+
+
 def test_empty_file_skipped():
     assert should_process(_event(size=0)) == (False, "empty-file")
 
