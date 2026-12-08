@@ -42,7 +42,7 @@ subfolder a thumbnail landed in. Poison files land under
 `quarantine/menu.jpg.report.json`), so one listing shows the bad
 file and its reason side by side.
 
-## Files (commit 3 of 5)
+## Files (commit 4 of 5)
 
 - `resize.py` — the pure rules, no GCP imports: target sizes
   (128, 256, 512), the 10 MiB source limit, the three image
@@ -72,6 +72,15 @@ file and its reason side by side.
   transient download/upload failure raises so the event is
   retried — except a missing object, which is gone for good and
   is still logged and dropped.
+- `deploy.sh` — the deploy (commit 4): creates the runtime
+  service account if missing, grants it least-privilege IAM (see
+  below), and deploys with `--retry` so commit 3's raised
+  transient failures actually redeliver. `PROJECT_ID` and
+  `IMAGE_RESIZE_BUCKET` come from the environment; nothing in
+  the script holds a real project id, bucket name or secret.
+  `--dry-run` prints every gcloud command and runs none of
+  them. Preflight checks fail early with the fix spelled out if
+  the bucket does not exist or an API is not enabled.
 - `requirements.txt` — functions-framework (pinned to the same
   version as the 00 case) + google-cloud-storage + Pillow 13.0.0
   (pinned, tested locally — see below).
@@ -81,6 +90,13 @@ file and its reason side by side.
   CloudEvents and `LocalStorage`. No GCP credentials, no network.
 - `tests/test_quarantine.py` — 11 tests for the quarantine
   helpers. Stdlib only.
+- `tests/test_deploy.py` — 10 tests for `deploy.sh` (commit 4).
+  Stdlib only: they run the script in `--dry-run` mode and
+  assert on the commands it would run — the deploy command
+  carries `--retry`, the IAM grants are least-privilege, and
+  missing config fails loudly. No GCP credentials, no network,
+  and dry-run never invokes gcloud at all (proven by a trap
+  `gcloud` on PATH).
 - `.gitignore` — `__pycache__/`, `*.pyc`, `.venv/`, `.pytest_cache/`.
 - `README.md` — this file.
 
@@ -90,7 +106,7 @@ file and its reason side by side.
 cd "02 - CloudFunctions-ImageResize"
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python -m pytest tests/ -v   # 75 tests, no GCP credentials needed
+python -m pytest tests/ -v   # 85 tests, no GCP credentials needed
 ```
 
 The handler can also be run under the Functions Framework for a
@@ -108,22 +124,58 @@ Without `IMAGE_RESIZE_LOCAL_ROOT` the handler builds a real
 `GcsStorage` client, which needs Application Default Credentials —
 that is expected in the deployed function, not locally.
 
-## Deploy (sketch — NOT RUN yet)
+## Deploy
 
 ```bash
-gcloud functions deploy resize-image --gen2 --runtime python312 \
-    --trigger-bucket <bucket> --entry-point resize_image \
-    --region australia-southeast1
+PROJECT_ID=my-gcp-project IMAGE_RESIZE_BUCKET=my-photo-bucket ./deploy.sh
 ```
 
-The deploy script + IAM least-privilege land in commit 4. Before
-the first deploy, enable the APIs the function needs (Cloud
-Functions, Cloud Run, Cloud Storage) and create the bucket — the
-deploy itself does not do that, and the first upload would
-trigger nothing without it. Commit 4 also passes `--retry`, which
-is what makes the commit-3 transient failures redeliver: without
-it a raised error is still visible as a failed execution in logs
-and metrics, but the event is not retried.
+Before the first deploy, enable the APIs the function needs
+(Cloud Functions, Cloud Run, Cloud Storage, Eventarc, Cloud
+Build) and create the bucket — the script checks both and fails
+early with the exact fix if either is missing, but it creates
+neither. `deploy.sh` creates the runtime service account
+(`resize-image-runner`) if it is missing, grants it the
+least-privilege roles in the IAM section below, and deploys
+`resize-image` (gen2, Python 3.12, Sydney region) with
+`--trigger-bucket` on your bucket and `--retry`. Defaults:
+512 MiB memory, 60 s timeout, max 10 instances — a 10 MiB
+source decodes and resizes three times in well under a minute,
+and the instance cap bounds the bill if retries ever multiply
+executions. All of it is overridable by environment variable
+(`REGION`, `FUNCTION_NAME`, `SERVICE_ACCOUNT_NAME`, `MEMORY`,
+`TIMEOUT`, `MAX_INSTANCES`); `./deploy.sh --dry-run` prints
+every command first so you can read the deploy before running
+it. **Not run yet** — no real GCP project, bucket or deploy has
+been used for this case; the script and its tests are the
+deliverable, the first real deploy is still to come.
+
+## IAM — least privilege (commit 4)
+
+The function runs as its own service account, not as the
+deployer, and the account gets only the roles the handler's two
+storage calls need. Nothing in this case gets Owner or Editor —
+a compromised function should not be able to redeploy itself,
+delete objects, or read the whole project.
+
+| Identity | Roles | Why |
+| --- | --- | --- |
+| `resize-image-runner` runtime service account | Storage Object Viewer (`roles/storage.objectViewer`) on the bucket; Storage Object Creator (`roles/storage.objectCreator`) on the bucket, conditioned to `thumbs/` or `quarantine/` prefixes | Read the source upload; write thumbnails and quarantine reports. Nothing else — no delete, no bucket admin. |
+| Eventarc trigger service account (Compute Engine default SA) | Cloud Run Invoker (`roles/run.invoker`) on the function | Lets the trigger invoke the function. gcloud normally grants this when the trigger is created; the script states it explicitly so the deploy does not depend on that side effect. |
+| Whoever runs `deploy.sh` | Cloud Functions Developer (`roles/cloudfunctions.developer`), Service Account User (`roles/iam.serviceAccountUser`) on the runtime account | Deploy the function and attach the runtime account — but not run as it, and not grant roles. Granted by an admin, not by this script. |
+
+One correction to the plan: the commit-4 sketch said Object
+Creator on `thumbs/` only, but commit 3's quarantine path also
+writes — the quarantined copy and its JSON report under
+`quarantine/`. A thumbs/-only grant would make a poison file's
+quarantine upload fail with 403, the handler would raise, and
+Eventarc would retry a file that can never succeed — the exact
+loop commit 3 was built to avoid. So the create grant carries
+an IAM condition allowing both prefixes (`thumbs/` or
+`quarantine/`) and nothing else. The condition is the boundary
+that makes "Object Creator" least-privilege here: without it
+the function could write anywhere in the bucket, including
+over the originals.
 
 ## 2026-12-07 — Day 2: Pillow resize + GCS download/upload
 
@@ -211,6 +263,56 @@ failing-storage fake; whether Eventarc actually redelivers
 depends on the `--retry` flag commit 4 adds, which is not
 deployed or tested against a real function yet.
 
+## 2026-12-09 — Day 4: deploy.sh + --retry + IAM
+
+Day 3 ended with the retry half-built: the handler raises on a
+transient failure, but nothing had told Eventarc to redeliver —
+that is a deploy-time decision, and it lands now. `deploy.sh`
+deploys `resize-image` with `--retry`, so a raised transient
+failure is redelivered with backoff instead of dropping a good
+file, while poison files still quarantine instead of raising
+and never consume a retry. The script also creates the runtime
+service account and grants it only what the handler needs:
+read the bucket, create under `thumbs/` or `quarantine/` and
+nowhere else (IAM condition), plus the trigger's invoke
+permission on the function. The deployer still needs its own
+roles (Functions Developer + Service Account User) granted by
+an admin — the script never grants roles to its caller.
+
+Three design points worth knowing:
+
+- **The retry is a deploy flag, not code.** The handler cannot
+  retry itself — it can only raise and let the platform decide.
+  That is why the test for `--retry` reads the deploy command
+  the script would run, not the handler: `tests/test_deploy.py`
+  runs `deploy.sh --dry-run` and asserts the printed
+  `gcloud functions deploy` line carries `--retry` (plus
+  `--gen2`, the trigger bucket, the entry point, the runtime
+  and the service account). A comment mentioning `--retry`
+  would pass a naive grep; the test checks the command line.
+- **Dry-run is the test seam.** The script's `run` helper
+  prints commands instead of executing them in `--dry-run`
+  mode, and dry-run uses only bash builtins — no `gcloud`, no
+  `dirname`, no network — so the tests prove it two ways: with
+  an empty PATH, and with a trap `gcloud` on PATH that fails
+  loudly if called. The same mode lets a human read the whole
+  deploy before running it.
+- **The IAM condition had to cover quarantine too.** The plan
+  said Object Creator on `thumbs/` only, but the handler writes
+  quarantine reports as well. Writing the condition from the
+  handler's actual calls — not from the plan — is what caught
+  it; a thumbs/-only grant would have turned every poison file
+  into an infinite retry loop.
+
+Honest limits: no real GCP project, no bucket, no real deploy —
+`deploy.sh` has never run against gcloud (no gcloud in this
+environment, so the exact `--condition` flag spelling and the
+trigger-SA invoker grant are from the gcloud docs, not a live
+run). The full suite was re-run locally on 9 Dec 2026: **85/85
+passing** (75 existing handler/rule tests + 10 new deploy
+tests), no GCP credentials needed. Retry behaviour itself is
+still only proven by a real transient failure on a real upload.
+
 ## What I will add next
 
 - Commit 1 (done 2026-12-06): scaffold + pure rules — `resize.py`
@@ -230,20 +332,28 @@ deployed or tested against a real function yet.
   retried; 75 tests total, no GCP credentials needed (11 new
   quarantine-helper tests, 6 new handler tests, 2 new rule
   tests).
-- Commit 4: `deploy.sh` + IAM least-privilege (runtime service
-  account: Storage Object Viewer on the source + Object Creator
-  on `thumbs/`, nothing else) + `--retry` so transient failures
-  redeliver.
+- Commit 4 (done 2026-12-09): `deploy.sh` + IAM least-privilege
+  (runtime service account: Storage Object Viewer on the bucket
+  + Object Creator conditioned to `thumbs/`/`quarantine/` only;
+  trigger SA gets Run Invoker; deployer needs Functions
+  Developer + Service Account User) + `--retry` so transient
+  failures redeliver; 10 new deploy tests (dry-run assertions,
+  no gcloud, no credentials) — 85 tests total, **85/85 passing
+  locally on 9 Dec 2026**. The script has
+  NOT been run against a real project yet.
 - Commit 5: cost notes at real volume + case finished.
 
-## Case status — day 3 of 5
+## Case status — day 4 of 5
 
-The resize is real and tested, and failure now has two honest
-outcomes instead of one silent one: a poison file is quarantined
-with a report anyone can read from the bucket, and a transient
-failure raises so the event is retried. What is still missing is
-everything that touches real GCP: the deploy, the bucket, the
-IAM, and the `--retry` flag that makes the retry real.
+Everything that can be built without a real project is now
+built: the resize is real and tested, failure has two honest
+outcomes (quarantine for poison files, raise-and-retry for
+transient failures), and the deploy that makes the retry real
+is scripted, least-privilege, and tested in dry-run. What is
+still missing is everything that touches real GCP: running
+`deploy.sh`, the bucket, and a real upload to prove the trigger
+fires, the thumbnails land, and a transient failure actually
+redelivers.
 
 Honest limits: no real deploy, no bucket created, no live GCS
 upload yet — the GCS path is a seam with a local fake. The cost

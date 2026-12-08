@@ -17,11 +17,12 @@ does for a real user and what it honestly costs.
   region), least-privilege IAM, cost notes at clinic volume.
 - `01 - Terraform-EventDriven-CloudRun` — pre-existing Terraform
   sample (event-driven Cloud Run), not a daily case.
-- `02 - CloudFunctions-ImageResize` — **new, day 1 of 5.**
+- `02 - CloudFunctions-ImageResize` — **day 4 of 5.**
   GCS-triggered thumbnails: an image upload produces 128/256/512
-  px thumbnails under `thumbs/` in the same bucket. Commit 1 is
-  the scaffold + pure rules (no real resize yet); the Pillow
-  resize + GCS download/upload land in commit 2.
+  px thumbnails under `thumbs/` in the same bucket. Commit 4 is
+  `deploy.sh` + least-privilege IAM + `--retry` so transient
+  failures redeliver; the script has not been run against a real
+  project yet. Commit 5 (cost notes) finishes the case.
 
 ## How the cases are built
 
