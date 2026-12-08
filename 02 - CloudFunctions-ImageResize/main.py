@@ -26,9 +26,11 @@ it up with the deploy script and IAM). Set the environment variable
 ``IMAGE_RESIZE_LOCAL_ROOT`` to point the default storage at a local
 directory instead of GCS.
 
-Deploy (commit 4 adds deploy.sh):
-    gcloud functions deploy resize-image --gen2 --runtime python312 \\
-        --trigger-bucket <bucket> --entry-point resize_image
+Deploy (commit 4): deploy.sh in this folder — it creates the
+least-privilege runtime service account, grants it read on the
+bucket and create under thumbs/ + quarantine/ only, and deploys
+with --retry so transient failures redeliver:
+    PROJECT_ID=<project> IMAGE_RESIZE_BUCKET=<bucket> ./deploy.sh
 """
 
 import logging
