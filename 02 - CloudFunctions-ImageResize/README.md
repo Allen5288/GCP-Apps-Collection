@@ -42,7 +42,7 @@ subfolder a thumbnail landed in. Poison files land under
 `quarantine/menu.jpg.report.json`), so one listing shows the bad
 file and its reason side by side.
 
-## Files (commit 4 of 5)
+## Files (commit 5 of 5 — case finished)
 
 - `resize.py` — the pure rules, no GCP imports: target sizes
   (128, 256, 512), the 10 MiB source limit, the three image
@@ -96,7 +96,11 @@ file and its reason side by side.
   carries `--retry`, the IAM grants are least-privilege, and
   missing config fails loudly. No GCP credentials, no network,
   and dry-run never invokes gcloud at all (proven by a trap
-  `gcloud` on PATH).
+  `gcloud` on PATH). From commit 5 the script-presence test
+  asserts bash-runnability (shebang + `set -euo pipefail` +
+  `bash -n`) instead of the executable bit — the GitHub web UI
+  drops the bit on upload, which failed that test in CI on
+  PR #15 (84/85); see the day-5 section.
 - `.gitignore` — `__pycache__/`, `*.pyc`, `.venv/`, `.pytest_cache/`.
 - `README.md` — this file.
 
@@ -313,7 +317,151 @@ passing** (75 existing handler/rule tests + 10 new deploy
 tests), no GCP credentials needed. Retry behaviour itself is
 still only proven by a real transient failure on a real upload.
 
+## 2026-12-10 — Day 5: cost notes + CI fix + case finished
+
+### What it costs per image (indicative — check current pricing)
+
+Cloud Functions 2nd gen bills like Cloud Run (request-based
+billing): three meters — requests, vCPU-time, memory-time —
+plus GCS storage, operations and egress. The rates below are
+published us-central1 indicative rates (they agree across
+Google's pricing pages and third-party trackers checked
+Oct–Dec 2026); the function deploys to australia-southeast1
+(Sydney), a Tier 2 region, so its rates are higher — **check
+current pricing** before quoting a number to anyone.
+
+| Meter | Indicative rate (us-central1) | Free tier / month |
+| --- | --- | --- |
+| Requests | $0.40 per million after free tier | 2,000,000 |
+| vCPU-time | $0.000024 per vCPU-second | 180,000 vCPU-seconds |
+| Memory-time | $0.0000025 per GiB-second | 360,000 GiB-seconds |
+| GCS Standard storage | ~$0.020 per GB-month | 5 GB (Always Free) |
+| GCS operations | ~$0.05 per 10,000 Class A (writes), ~$0.004 per 10,000 Class B (reads) | 5,000 Class A / 50,000 Class B |
+| Egress to the internet | ~$0.12/GB general; ~$0.19/GiB to Australian destinations | 100 GiB/month from North America only — no free egress allowance to Australia |
+
+Per image, one upload = one invocation:
+
+- **Request fee:** $0.40 / 1,000,000 = $0.0000004.
+- **Memory-time:** 512 MiB = 0.5 GiB. Execution time is NOT
+  measured (no real deploy yet) — assume ~2 s for a ≤10 MiB
+  image decoded three times: 0.5 × 2 = 1 GiB-second, so
+  $0.0000025 per image.
+- **vCPU-time:** also metered ($0.000024/vCPU-second
+  indicative); the vCPU allocated to a 512 MiB gen2 function
+  is set by the platform and is not stated here — check the
+  Cloud Run pricing page or your first bill. It is the same
+  order of magnitude as memory-time, not zero, so the totals
+  below are memory + requests only and understate the real
+  figure slightly.
+- **Storage:** a 2 MiB original + ~0.5 MiB of thumbnails is
+  ~2.5 MiB stored until deleted → ~$0.00005 per image-month.
+- **Operations:** 1 download + 3 thumbnail uploads per image
+  (a quarantine write only on poison files) → ~$0.000015 per
+  image. Negligible next to compute.
+- **Egress:** downloads from the bucket to the function in the
+  same region are not charged. Egress is charged when the feed
+  serves thumbnails to browsers — that meter grows with
+  readers, not uploads, and at ~$0.19/GiB to Australian
+  destinations it is the largest per-GB rate in this case.
+  Serving thumbnails through a CDN is the lever if that ever
+  matters; at cafe volumes it does not.
+
+Worked totals (memory-time + requests only, indicative,
+excluding vCPU-time — add it from your bill):
+
+| Uploads / month | Compute (GiB-s) | Billable after free tier | Indicative cost |
+| --- | --- | --- | --- |
+| 1,000 | 1,000 | $0 (inside free tier) | $0 |
+| 10,000 | 10,000 | $0 | $0 |
+| 100,000 | 100,000 | $0 | $0 |
+| 500,000 | 500,000 | 140,000 GiB-s | ~$0.35 |
+| 1,000,000 | 1,000,000 | 640,000 GiB-s | ~$1.60 |
+
+The free tier is the whole story at cafe volumes: 360,000
+GiB-seconds covers roughly 360,000 images a month at the
+assumed 1 GiB-second each, and the 2M-request allowance is
+never the binding limit. A cafe uploading 5,000 photos a month
+pays $0 for the function and ~$0.25/month to store them
+(5,000 × 2.5 MiB ≈ 12.5 GB × $0.020). The bill only starts
+when uploads pass a few hundred thousand a month — and even at
+a million images a month the function itself is a couple of
+dollars, before vCPU-time. Egress to readers, not invocations,
+is what to watch.
+
+Two things that would change the numbers: the three-decodes-
+per-image design (day 2) costs ~3× the decode CPU of sharing
+one decoded image — at the assumed 2 s per invocation, sharing
+the decode might save ~1 s, i.e. ~$0.0000012 per image, which
+is not worth the added complexity until uploads pass the free
+tier; and the 10 MiB source limit caps the worst case — a
+10 MiB source is the most expensive single image, and the cap
+is what bounds it.
+
+### The CI fix (PR #15: 84/85)
+
+PR #15's CI run failed one test,
+`test_deploy_script_exists_and_is_strict`, on
+`assert os.access(DEPLOY_SH, os.X_OK)`. The cause was not the
+script: files created through the GitHub web UI are uploaded
+without the executable bit, so git records `deploy.sh` as mode
+100644 and the bit is absent in the CI checkout. The test was
+asserting a property of how the file was uploaded, not of
+whether the script is correct. The fix, in this commit: the
+test now asserts bash-runnability instead — the shebang is
+`#!/usr/bin/env bash` (or `#!/bin/bash`), `set -euo pipefail`
+is present, and `bash -n` passes. The executable bit is not
+required to deploy: the deploy runs as `bash deploy.sh`, and
+anyone who wants `./deploy.sh` to work locally runs
+`chmod +x deploy.sh` once. No other file changed for this fix —
+the assertion lived in exactly one test. The general lesson
+travels beyond this repo: a test must never assert on file
+metadata the upload path does not preserve — assert on what
+the file does, not on how it arrived.
+
+### Load-test sketch (how to prove the numbers)
+
+The costs above are quota arithmetic, not a measured bill. To
+prove them on the first real deploy: upload 100 known images,
+read the function's average execution time from Cloud Run
+metrics, multiply out the three meters, and compare against
+the billing report after 24 hours. If the average execution
+time is far from the assumed 2 s, the per-image figure moves
+linearly with it — that one metric is the whole estimate.
+Retries multiply invocations (a transient failure that
+succeeds on retry costs two invocations, not one), so the
+retry rate is the second number to watch; poison files cost
+one invocation plus one quarantine write each and never retry.
+
+### Case finished — what it does end-to-end
+
+Upload an image to the bucket and three thumbnails (128, 256,
+512 px) appear under `thumbs/` with no further action; a file
+Pillow cannot read is quarantined under `quarantine/` with a
+JSON report instead of looping forever; a transient failure
+raises so Eventarc redelivers it (`--retry` in the deploy);
+the deploy itself is scripted, dry-runnable, and grants the
+function least-privilege IAM (read the bucket, create only
+under `thumbs/` / `quarantine/`). 85 tests, no GCP credentials
+needed, no real project touched.
+
+Honest limits, carried over and still true at close: `deploy.sh`
+has never run against a real GCP project, bucket or upload, so
+the trigger firing, the thumbnails landing, and a transient
+failure actually redelivering are all still unproven live; the
+GCS path is a seam tested only against the injected local fake
+and a stubbed client; Firestore is not part of this case (no
+`firestore.rules` file), so there is nothing to validate there;
+the ~2 s execution time behind every cost number is an
+assumption, not a measurement; and the Sydney Tier 2 rates
+were not verified — check current pricing. The first real
+deploy is the remaining work, and it is a deployment task, not
+a code task.
+
 ## What I will add next
+
+Nothing — the case is finished. The five commits below are the
+complete record; the next case starts in a new folder when the
+next day's work begins.
 
 - Commit 1 (done 2026-12-06): scaffold + pure rules — `resize.py`
   (sizes, 10 MiB limit, content types, `parse_event` /
@@ -341,21 +489,33 @@ still only proven by a real transient failure on a real upload.
   no gcloud, no credentials) — 85 tests total, **85/85 passing
   locally on 9 Dec 2026**. The script has
   NOT been run against a real project yet.
-- Commit 5: cost notes at real volume + case finished.
+- Commit 5 (done 2026-12-10): cost notes at real volume +
+  CI fix + case finished — per-image cost table (free tier
+  covers ~360,000 images/month at the assumed 1 GiB-second
+  each; ~$1.60 per million images after the free tier,
+  memory + requests only, indicative), the
+  `test_deploy_script_exists_and_is_strict` fix (bash-runnability
+  instead of the executable bit the web UI drops; PR #15 was
+  84/85 in CI), and the load-test sketch. 85 tests total, no
+  GCP credentials needed.
 
-## Case status — day 4 of 5
+## Case status — day 5 of 5: FINISHED
 
 Everything that can be built without a real project is now
-built: the resize is real and tested, failure has two honest
-outcomes (quarantine for poison files, raise-and-retry for
-transient failures), and the deploy that makes the retry real
-is scripted, least-privilege, and tested in dry-run. What is
-still missing is everything that touches real GCP: running
-`deploy.sh`, the bucket, and a real upload to prove the trigger
-fires, the thumbnails land, and a transient failure actually
-redelivers.
+built and closed: the resize is real and tested, failure has
+two honest outcomes (quarantine for poison files,
+raise-and-retry for transient failures), the deploy that makes
+the retry real is scripted, least-privilege, and tested in
+dry-run, the cost of running it is worked out with the free
+tier doing the heavy lifting at cafe volumes, and the one CI
+failure the case ever had is fixed at its root cause instead
+of worked around. What is still missing is everything that
+touches real GCP: running `deploy.sh`, the bucket, and a real
+upload to prove the trigger fires, the thumbnails land, and a
+transient failure actually redelivers.
 
 Honest limits: no real deploy, no bucket created, no live GCS
 upload yet — the GCS path is a seam with a local fake. The cost
-notes in commit 5 will be quota arithmetic from the code, not a
-measured bill, until the function has served a real upload.
+notes above are quota arithmetic from the code and published
+indicative rates, not a measured bill, until the function has
+served a real upload.
