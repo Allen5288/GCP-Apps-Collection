@@ -17,12 +17,24 @@ does for a real user and what it honestly costs.
   region), least-privilege IAM, cost notes at clinic volume.
 - `01 - Terraform-EventDriven-CloudRun` — pre-existing Terraform
   sample (event-driven Cloud Run), not a daily case.
-- `02 - CloudFunctions-ImageResize` — **day 4 of 5.**
+- `02 - CloudFunctions-ImageResize` — **finished, 5/5.**
   GCS-triggered thumbnails: an image upload produces 128/256/512
-  px thumbnails under `thumbs/` in the same bucket. Commit 4 is
-  `deploy.sh` + least-privilege IAM + `--retry` so transient
-  failures redeliver; the script has not been run against a real
-  project yet. Commit 5 (cost notes) finishes the case.
+  px thumbnails under `thumbs/` in the same bucket. Deploy script
+  + least-privilege IAM + `--retry` so transient failures
+  redeliver; cost notes close the case. The deploy script has not
+  been run against a real project yet.
+- `03 - CloudFunctions-BookingReminders` — **day 1 of 5.**
+  Scheduled booking reminders for the physio clinic: a Cloud
+  Scheduler job calls an HTTP function every 15 minutes, which
+  scans Firestore `bookings` for appointments in the next 24
+  hours and publishes one message per due reminder to the
+  `booking-reminders` Pub/Sub topic, recording each reminder in
+  Firestore so it is never sent twice. Day 1 is the scaffold:
+  pure reminder rules (24h / 2h windows), the HTTP entry point,
+  Firestore + Pub/Sub seams with in-memory fakes, 43 tests. The
+  sender function (day 3) and the deploy script + Scheduler job
+  (day 4) are still to come; nothing has run against a real GCP
+  project yet.
 
 ## How the cases are built
 
