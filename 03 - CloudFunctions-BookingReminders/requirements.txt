@@ -1,0 +1,12 @@
+# BookingReminders on GCP — Cloud Functions (2nd gen), Python 3.12.
+# functions-framework pinned to the SAME version as the finished
+# 00 - CloudFunctions-AsyncUserRegisterApi and 02 -
+# CloudFunctions-ImageResize cases (3.8.2), so all three cases
+# deploy on the same runtime behaviour.
+functions-framework==3.8.2
+# Firestore (bookings + reminder records) and Pub/Sub (the
+# booking-reminders topic), pinned to the same versions as the 00
+# case (2.19.0 / 2.25.2). Both are imported lazily in main.py, so
+# the tests never need them installed.
+google-cloud-firestore==2.19.0
+google-cloud-pubsub==2.25.2
