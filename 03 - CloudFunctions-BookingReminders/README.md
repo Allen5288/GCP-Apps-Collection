@@ -59,7 +59,7 @@ Cloud Scheduler (every 15 min) ──>  Cloud Function (2nd gen, HTTP)
                                              reminders (dedupe)
 ```
 
-## Files (day 1 of 5 — scaffold)
+## Files (day 2 of 5 — seed + smoke test)
 
 - `reminders.py` — the pure rules, no GCP imports: the two windows
   (24h, 2h), `parse_time` (ISO 8601 → aware UTC, naive read as
@@ -84,9 +84,31 @@ Cloud Scheduler (every 15 min) ──>  Cloud Function (2nd gen, HTTP)
   is counted as an error and the scan continues — one bad row never
   fails the run for every other patient, and a failed reminder is
   not recorded, so the next run retries it. Set
-  `BOOKING_REMINDERS_USE_LOCAL=1` to run against the fakes
-  (empty until seeded — day 2 adds a seed file and a Functions
-  Framework smoke test).
+  `BOOKING_REMINDERS_USE_LOCAL=1` to run against the fakes; the
+  local store is one per process, so a second call in the same
+  process sees the first call's recorded reminders (that is what
+  makes the local dedupe real). Seed it with
+  `BOOKING_REMINDERS_SEED_FILE=seed_bookings.json`, loaded once
+  when the store is first built — see `seed.py`.
+- `seed.py` — the seed bookings (day 2): ten fictional clinic
+  bookings timed relative to a reference `now`, so the seed never
+  goes stale — 20h and exactly-24h away (due 24h), 1h and
+  exactly-2h away (due 2h), 30h away (too early), cancelled,
+  completed and pending (skipped with a reason), in the past and
+  missing `start_time` (never listed). `seed_bookings(now)` builds
+  them, `seed_store(store, now)` loads them into a store,
+  `write_seed_file(path, now)` writes them as JSON for the smoke
+  test, and `python seed.py` (or `--dry-run`) prints a table of
+  what one scan would do, so the scan can be eyeballed before it
+  ever touches GCP. `--now` anchors the seed for repeatable runs.
+- `scripts/smoke_test.py` — the local smoke test (day 2): starts
+  the real Functions Framework server as a subprocess, seeded from
+  the JSON file, calls the HTTP entry point twice over
+  `http://127.0.0.1:<port>/`, and compares both summaries with an
+  in-process run of the same seed — first scan sends 4, skips 3,
+  errors 0; second scan sends 0, skips 7. Exit 0 is a pass; exit 2
+  means functions-framework is not installed. No GCP project,
+  credentials or network.
 - `requirements.txt` — functions-framework pinned to 3.8.2, the
   same version as the 00 and 02 cases; google-cloud-firestore
   2.19.0 and google-cloud-pubsub 2.25.2, the same pins as the 00
@@ -96,7 +118,23 @@ Cloud Scheduler (every 15 min) ──>  Cloud Function (2nd gen, HTTP)
 - `tests/test_main.py` — 11 tests for the handler, with the
   in-memory fakes and injected stub clients for the Firestore and
   Pub/Sub surfaces. No GCP credentials, no network.
-- `.gitignore` — `__pycache__/`, `*.pyc`, `.venv/`, `.pytest_cache/`.
+- `tests/test_seed.py` — 9 tests for the seed: ten bookings with
+  unique ids, times relative to `now`, the expected decision for
+  every booking, seven listed as upcoming, realistic contact data,
+  JSON round-trip, the dry-run table and totals, determinism for a
+  fixed `now`, and the `--out` CLI.
+- `tests/test_smoke.py` — 8 tests for the end-to-end flow: the
+  seeded scan sends each due window once with the payload matching
+  the recorded reminder, the second run sends nothing, the
+  default local store seeds from file and dedupes across calls,
+  bad/missing seed files fail loudly, the real Functions
+  Framework server (skipped when it is not installed) returns the
+  same summaries over HTTP, and the standalone
+  `scripts/smoke_test.py` computes its expected summaries
+  (regression test for the `main`-module shadowing bug).
+- `.gitignore` — `__pycache__/`, `*.pyc`, `.venv/`, `.pytest_cache/`,
+  plus `seed_bookings.json` — the generated seed file goes stale
+  within a day, so it is never committed.
 
 ## Run it locally
 
@@ -104,24 +142,50 @@ Cloud Scheduler (every 15 min) ──>  Cloud Function (2nd gen, HTTP)
 cd "03 - CloudFunctions-BookingReminders"
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python -m pytest tests/ -v   # 43 tests, no GCP credentials needed
+python -m pytest tests/ -v   # 60 tests, no GCP credentials needed
 ```
 
-Day 1 has no Functions Framework smoke test yet: the local store
-starts empty, so there is nothing to scan until day 2 adds a seed
-file. The handler can be imported and the rules exercised directly
-— the tests do exactly that.
+Dry-run the scan against the seed, before anything is served:
+
+```bash
+python seed.py
+# BookingReminders dry run — seed relative to <now>
+# bk-seed-24h ... send 24h, bk-seed-2h ... send 2h, ...
+# would send 4, skip 3, errors 0
+```
+
+Smoke-test the function under the real Functions Framework:
+
+```bash
+python scripts/smoke_test.py
+# server up on http://127.0.0.1:<port>/ ...
+# scan 1: {'sent': 4, 'skipped': 3, 'errors': 0, ...}
+# scan 2: {'sent': 0, 'skipped': 7, 'errors': 0, ...}
+# PASS — first scan sent 4 reminders, second scan sent 0 ...
+```
+
+The script writes a fresh seed file to a temp file itself; pass
+`--seed-file seed_bookings.json` to use your own (write it just
+before the run with `python seed.py --out seed_bookings.json`, so
+its start times are fresh). Or run the server by hand:
+
+```bash
+python seed.py --out seed_bookings.json
+BOOKING_REMINDERS_USE_LOCAL=1 BOOKING_REMINDERS_SEED_FILE=seed_bookings.json \
+  functions-framework --target send_booking_reminders --port 8080
+curl http://127.0.0.1:8080/   # twice: second call sends 0
+```
 
 ## 5-day plan
 
-- **Day 1 (this commit) — scaffold:** pure reminder rules, HTTP
-  entry point, Firestore + Pub/Sub seams with in-memory fakes,
-  43 tests, README with the plan.
-- **Day 2 — seed data + local smoke test:** a seed bookings file
-  (a handful of realistic clinic bookings across the windows and
-  statuses), a local run under the Functions Framework against the
-  fakes, and a `--dry-run`-style summary print so the scan can be
-  eyeballed before it ever touches GCP.
+- **Day 1 — scaffold:** pure reminder rules, HTTP entry point,
+  Firestore + Pub/Sub seams with in-memory fakes, 43 tests, README
+  with the plan.
+- **Day 2 (this commit) — seed data + local smoke test:** a seed
+  bookings file (ten realistic clinic bookings across the windows
+  and statuses), a local run under the Functions Framework against
+  the fakes, and a `--dry-run`-style summary print so the scan can
+  be eyeballed before it ever touches GCP. Suite grows to 60 tests.
 - **Day 3 — the sender:** a second function subscribed to
   `booking-reminders` that sends the message (logging sender first,
   SMS/email provider behind a seam), with redelivery safety — the
@@ -175,6 +239,47 @@ functions-framework import in `main.py` degrades to a no-op
 decorator when the library is not installed, so tests run without
 it — the deployed function always has it (requirements.txt), and
 day 2's smoke test will run under the real framework.
+
+## 2026-12-12 — Day 2: seed + local smoke test
+
+Day 2 is the first time the function runs as a server rather than
+as a unit under test. The seed is the key decision: ten bookings
+timed relative to `now`, not fixed dates, because a fixed seed
+would be in the past within a day and the smoke test would quietly
+test nothing. Every decision the scan can make is in there — both
+windows, both exact boundaries, too-early, cancelled, completed,
+pending, in the past, missing `start_time` — so the expected
+summary (sent 4, skipped 3, errors 0) is a real assertion about
+the rules, not a count of whatever happened to be in the file.
+
+The second decision is the one-per-process local store. The first
+version of `_default_store` built a fresh empty `InMemoryStore` on
+every call, which meant every HTTP request started from nothing
+and the dedupe could never be observed through the server — the
+smoke test's second call would have re-sent everything and proved
+nothing. Caching the store per process is the honest local analogue
+of Firestore: the deployed function persists reminders in a
+collection; the local function persists them in the process. The
+seed file is loaded once, when that store is first built, and a bad
+seed file raises instead of silently scanning empty.
+
+What the smoke test actually proves: the handler, the seed, the
+per-process store and the Functions Framework wiring agree — the
+server's first scan returns the same summary the in-process scan
+computes, and its second scan sends nothing. The standalone script
+(`scripts/smoke_test.py`) computes the expected summaries from the
+rules rather than hard-coding them, so it checks the server
+against the code, not against numbers typed into the script. The
+pytest server test does the same check inside the suite and skips
+cleanly when functions-framework is not installed.
+
+Honest limits: still no real GCP project, no Firestore collection,
+no Pub/Sub topic, no Scheduler job, no real deploy — the smoke
+test runs the real framework, but against the in-memory fakes, so
+no message has been published to a real topic and no patient has
+been contacted. The sender still does not exist (day 3). The seed
+patients are fictional; the phone numbers and emails are invented
+(`@example.com`, `+61 400 100 0xx`).
 
 ## Deploy
 
