@@ -13,7 +13,11 @@ function scans Firestore `bookings` for appointments in the next
 24 hours, and for each one due a reminder it publishes one message
 to the `booking-reminders` Pub/Sub topic and records the reminder
 in Firestore so it is never sent twice. The actual sending (SMS /
-email) is a second function subscribed to the topic — day 3.
+email) is a second function subscribed to the topic (day 3): it
+delivers through a sender seam — a logging sender by default, a
+real provider behind an interface — and flips the reminder
+document `pending` → `sent` / `failed`, so a redelivered Pub/Sub
+message never contacts a patient twice.
 
 ## Why this shape
 
@@ -32,8 +36,8 @@ Two design points worth knowing up front:
   third-party. Doing it inside the scan would make one bad phone
   number fail the run for every other patient and would tie the
   schedule to the sender's latency. Publishing one message per
-  reminder keeps the scan fast and lets the sender retry on its own
-  (day 3). The Firestore reminder document is the dedupe: the
+  reminder keeps the scan fast and lets the sender retry on its own.
+  The Firestore reminder document is the dedupe on both sides: the
   handler checks it before publishing, so a Scheduler retry or a
   re-run after a crash resends nothing.
 - **One reminder per window, smallest window wins.** A booking 90
@@ -54,12 +58,17 @@ Cloud Scheduler (every 15 min) ──>  Cloud Function (2nd gen, HTTP)
                                         │  message + record reminder
                                         ├──> Pub/Sub topic
                                         │    booking-reminders
-                                        │    (sender subscribes, day 3)
                                         └──> Firestore collection
                                              reminders (dedupe)
+Pub/Sub topic ──> Cloud Function (2nd gen, event) deliver_booking_reminder
+                       │  already sent/failed? → ack, no-op
+                       │  send via sender seam (log / provider)
+                       │  transient error → raise, Pub/Sub redelivers
+                       │  poison / permanent → mark failed, ack
+                       └──> Firestore reminders: pending → sent/failed
 ```
 
-## Files (day 2 of 5 — seed + smoke test)
+## Files (day 3 of 5 — the sender)
 
 - `reminders.py` — the pure rules, no GCP imports: the two windows
   (24h, 2h), `parse_time` (ISO 8601 → aware UTC, naive read as
@@ -71,9 +80,27 @@ Cloud Scheduler (every 15 min) ──>  Cloud Function (2nd gen, HTTP)
   (`<bookingId>__<window>`, rejects ids with slashes),
   `build_reminder` (one dict for both the Firestore document and
   the Pub/Sub payload, so the two can never disagree).
-- `main.py` — the `send_booking_reminders` HTTP entry point and the
-  two seams. `BookingStore` (`list_upcoming` / `reminder_exists` /
-  `record_reminder`): `InMemoryStore` is the fake used by tests and
+- `sender.py` — the delivery logic (day 3), no GCP imports:
+  `deliver_reminder` (validate → dedupe on the reminder key → send
+  → flip the document `pending` → `sent` / `failed`),
+  `handle_pubsub_event` / `decode_pubsub_event` (base64 JSON out of
+  the CloudEvent), `format_message` and `channel_for` (`@` →
+  email, otherwise SMS), and the `MessageSender` seam:
+  `LoggingSender` (the default — logs, sends nothing to anyone)
+  and `ProviderSender` (a real SMS/email provider injected behind
+  `send_sms` / `send_email`, error names mapped to
+  transient/permanent; no provider wired in this case, and
+  selecting it unconfigured raises instead of faking success).
+  Retry semantics: transient failures raise so Pub/Sub redelivers,
+  poison payloads and permanent failures are acked, and the
+  reminder key is passed to the provider as its idempotency key.
+- `main.py` — the `send_booking_reminders` HTTP entry point, the
+  `deliver_booking_reminder` Pub/Sub entry point (thin wiring into
+  `sender.py`, in `main.py` because Cloud Functions looks for
+  entry points there), and the seams. `BookingStore`
+  (`list_upcoming` / `reminder_exists` / `record_reminder`, plus
+  the sender's `get_reminder` / `update_reminder`):
+  `InMemoryStore` is the fake used by tests and
   local runs, `FirestoreStore` is the real client, imported lazily
   — its query is a range on `start_time` only, with status filtered
   in Python, so no composite index is needed (see the docstring).
@@ -87,7 +114,8 @@ Cloud Scheduler (every 15 min) ──>  Cloud Function (2nd gen, HTTP)
   `BOOKING_REMINDERS_USE_LOCAL=1` to run against the fakes; the
   local store is one per process, so a second call in the same
   process sees the first call's recorded reminders (that is what
-  makes the local dedupe real). Seed it with
+  makes the local dedupe real), and the sender shares that store,
+  so locally the same documents flip to `sent`. Seed it with
   `BOOKING_REMINDERS_SEED_FILE=seed_bookings.json`, loaded once
   when the store is first built — see `seed.py`.
 - `seed.py` — the seed bookings (day 2): ten fictional clinic
@@ -113,7 +141,8 @@ Cloud Scheduler (every 15 min) ──>  Cloud Function (2nd gen, HTTP)
   same version as the 00 and 02 cases; google-cloud-firestore
   2.19.0 and google-cloud-pubsub 2.25.2, the same pins as the 00
   case. Both GCP libraries are imported lazily, so the tests never
-  need them installed.
+  need them installed. Day 3 adds no dependency: the sender is
+  stdlib-only and the provider seam imports no SDK.
 - `tests/test_reminders.py` — 32 tests for the pure rules.
 - `tests/test_main.py` — 11 tests for the handler, with the
   in-memory fakes and injected stub clients for the Firestore and
@@ -123,6 +152,16 @@ Cloud Scheduler (every 15 min) ──>  Cloud Function (2nd gen, HTTP)
   every booking, seven listed as upcoming, realistic contact data,
   JSON round-trip, the dry-run table and totals, determinism for a
   fixed `now`, and the `--out` CLI.
+- `tests/test_sender.py` — 26 tests for the sender: delivery flips
+  `pending` → `sent` with channel/provider/message ids recorded,
+  redelivery of a `sent` or `failed` key is a no-op, a missing
+  document (message beat the scan's record) is recorded then sent,
+  transient failures raise for redelivery and count attempts,
+  permanent failures mark `failed` and ack, eight poison payloads
+  are dropped, a failed mark-sent propagates, the provider seam
+  routes by channel and maps errors, malformed Pub/Sub events are
+  acked, and scan → publish → deliver works end to end. No GCP
+  credentials, no network, nobody contacted.
 - `tests/test_smoke.py` — 8 tests for the end-to-end flow: the
   seeded scan sends each due window once with the payload matching
   the recorded reminder, the second run sends nothing, the
@@ -142,7 +181,7 @@ Cloud Scheduler (every 15 min) ──>  Cloud Function (2nd gen, HTTP)
 cd "03 - CloudFunctions-BookingReminders"
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python -m pytest tests/ -v   # 60 tests, no GCP credentials needed
+python -m pytest tests/ -v   # 86 tests, no GCP credentials needed
 ```
 
 Dry-run the scan against the seed, before anything is served:
@@ -181,16 +220,19 @@ curl http://127.0.0.1:8080/   # twice: second call sends 0
 - **Day 1 — scaffold:** pure reminder rules, HTTP entry point,
   Firestore + Pub/Sub seams with in-memory fakes, 43 tests, README
   with the plan.
-- **Day 2 (this commit) — seed data + local smoke test:** a seed
+- **Day 2 — seed data + local smoke test:** a seed
   bookings file (ten realistic clinic bookings across the windows
   and statuses), a local run under the Functions Framework against
   the fakes, and a `--dry-run`-style summary print so the scan can
   be eyeballed before it ever touches GCP. Suite grows to 60 tests.
-- **Day 3 — the sender:** a second function subscribed to
-  `booking-reminders` that sends the message (logging sender first,
-  SMS/email provider behind a seam), with redelivery safety — the
-  reminder document flips `pending` → `sent`, and a redelivered
-  Pub/Sub message for an already-`sent` key is a no-op.
+- **Day 3 (this commit) — the sender:** a second function
+  subscribed to `booking-reminders` that sends the message
+  (logging sender first, SMS/email provider behind a seam), with
+  redelivery safety — the reminder document flips `pending` →
+  `sent` / `failed`, a redelivered Pub/Sub message for an
+  already-finished key is a no-op, transient failures raise so
+  Pub/Sub redelivers, and poison is acked. Suite grows to 86
+  tests.
 - **Day 4 — deploy.sh + Scheduler + IAM:** the deploy script
   (least-privilege runtime service account, Scheduler job every 15
   minutes with an OIDC token, HTTP trigger), `--dry-run` mode and
@@ -281,13 +323,62 @@ been contacted. The sender still does not exist (day 3). The seed
 patients are fictional; the phone numbers and emails are invented
 (`@example.com`, `+61 400 100 0xx`).
 
+## 2026-12-13 — Day 3: the sender
+
+Day 3 is delivery, and delivery is where at-least-once messaging
+bites. Pub/Sub will redeliver: a slow ack, a crash after sending,
+a deploy mid-flight. So the sender is built around the reminder
+key the scan already recorded — `<bookingId>__<window>` is the
+Firestore document id, the payload's dedupe key, and now also the
+idempotency key handed to the provider. A redelivery whose
+document already says `sent` or `failed` acks without contacting
+the patient again, which is the whole point: the clinic's worst
+outcome is not a late reminder, it is two texts saying the same
+thing, or a "see you soon" for an appointment already dealt with.
+
+The retry split is the second decision. Transient failures — a
+provider 503, Firestore unavailable while marking `sent` — raise
+out of the event function, because returning normally would ack
+the message and lose the reminder; raising is how you ask Pub/Sub
+to redeliver. Poison is the opposite: a payload whose reminder
+key disagrees with its own booking and window, an unparseable
+time, nobody to send to — redelivering that a hundred times
+changes nothing, so it is logged and acked. Permanent send
+failures (a bad number) sit with poison: mark the document
+`failed` with the reason, ack, and let a human look at the audit
+trail. Attempts are counted on the document either way.
+
+Two honest edges. The scan publishes before it records, so the
+message can arrive before the reminder document exists; the
+sender records the payload itself in that case (payload and
+document are the same dict by construction), rather than failing
+a good reminder over a race. And if the send succeeds but marking
+`sent` fails, the redelivery sends again — no ordering of two
+systems closes that gap, which is exactly why the provider seam
+takes an idempotency key: a real provider that honours it makes
+the resend a no-op on their side too.
+
+Honest limits: the default sender only logs. There is no SMS or
+email provider account, no credentials, and no patient has been
+contacted; `ProviderSender` is the interface and the error
+mapping, tested against a fake provider, and selecting it with
+nothing wired raises `SenderNotConfigured` (transient, so the
+message is kept for redelivery) instead of pretending a log line
+was a text. Still no real GCP project, topic subscription,
+Scheduler job or deploy — the event shape is tested with a fake
+CloudEvent matching the Functions Framework contract, not a live
+delivery. That wiring is day 4.
+
 ## Deploy
 
 Not yet — day 4 adds `deploy.sh`. The intended shape, for the
-record: `send-booking-reminders` (gen2, Python 3.12, Sydney
-region), HTTP trigger, invoked by a Cloud Scheduler job every 15
-minutes with an OIDC token for the runtime service account; the
-sender function (day 3) subscribes to the `booking-reminders`
-topic. No real project id, topic or collection name is baked in —
+record: two gen2 Python 3.12 functions from this one source
+directory in the Sydney region — `send-booking-reminders` (HTTP
+trigger, invoked by a Cloud Scheduler job every 15 minutes with an
+OIDC token for the runtime service account) and
+`deliver-booking-reminder` (subscribed to the `booking-reminders`
+topic). No real project id, topic or collection name is baked in —
 `BOOKINGS_COLLECTION`, `REMINDERS_COLLECTION`, `REMINDERS_TOPIC`
-and `GCP_PROJECT` all come from the environment.
+and `GCP_PROJECT` all come from the environment, and the sender
+stays on the logging default unless `REMINDER_SENDER=provider` is
+set with a real provider wired behind it.

@@ -5,8 +5,9 @@ The function scans the clinic's Firestore ``bookings`` for
 appointments in the next 24 hours and, for each one due a reminder,
 publishes one message to the ``booking-reminders`` Pub/Sub topic and
 records the reminder in Firestore so it is never sent twice. The
-actual sending (SMS / email) is a second function subscribed to the
-topic — day 3. This function only decides and publishes.
+actual sending (SMS / email) is the second function in this file,
+``deliver_booking_reminder``, subscribed to the topic (day 3, logic
+in ``sender.py``). This function only decides and publishes.
 
 Why Scheduler -> HTTP instead of a Pub/Sub-scheduled trigger: the
 job needs to run on a clock, not on an event, and Scheduler's HTTP
@@ -19,9 +20,9 @@ Why publish instead of sending directly: sending (SMS/email) is
 slow, flaky and third-party. Doing it inside the scan would make
 one bad phone number fail the whole run and would couple the
 schedule to the sender's latency. Publishing one message per
-reminder keeps the scan fast and lets the sender retry on its own
-(see day 3). The Firestore reminder document is the dedupe: the
-handler checks it before publishing, so a Scheduler retry or a
+reminder keeps the scan fast and lets the sender retry on its own.
+The Firestore reminder document is the dedupe: the handler checks
+it before publishing, so a Scheduler retry or a
 re-run after a crash resends nothing.
 
 Storage and publishing sit behind two small seams — ``BookingStore``
@@ -38,11 +39,15 @@ reminders — that is what makes the local dedupe real. Seed it with
 ``python seed.py --out seed_bookings.json`` just before the run);
 without a seed file it starts empty.
 
-Deploy (day 4 adds deploy.sh):
+Deploy (day 4 adds deploy.sh): two functions from this one source
+directory, so both entry points live in ``main.py`` —
     gcloud functions deploy send-booking-reminders --gen2 \\
         --runtime python312 --trigger-http --entry-point send_booking_reminders
-    # plus a Cloud Scheduler job calling it every 15 minutes with an
-    # OIDC token for the runtime service account.
+    gcloud functions deploy deliver-booking-reminder --gen2 \\
+        --runtime python312 --trigger-topic booking-reminders \\
+        --entry-point deliver_booking_reminder
+    # plus a Cloud Scheduler job calling the first every 15 minutes
+    # with an OIDC token for the runtime service account.
 """
 
 import json
@@ -51,6 +56,7 @@ import os
 from datetime import datetime, timezone
 
 import reminders
+import sender as sender_module
 
 try:
     import functions_framework
@@ -61,6 +67,10 @@ except ImportError:  # pragma: no cover - local runs without the framework
     class _NoFramework:
         @staticmethod
         def http(func):
+            return func
+
+        @staticmethod
+        def cloud_event(func):
             return func
 
     functions_framework = _NoFramework()
@@ -75,6 +85,9 @@ PROJECT = os.environ.get("GCP_PROJECT")
 # The cached local-mode store (see _default_store). Module-level on
 # purpose: one store per process is what makes the local dedupe real.
 _local_store = None
+# Same idea for the local-mode logging sender, so a local run can
+# inspect everything it "sent" across calls.
+_local_sender = None
 
 
 class BookingStore:
@@ -83,9 +96,12 @@ class BookingStore:
     ``list_upcoming(now)`` returns booking dicts with appointments
     starting after ``now`` and within the next 24 hours (the longest
     window — anything later cannot be due). ``reminder_exists(key)``
-    and ``record_reminder(reminder)`` are the dedupe read/write on
-    the reminders collection. Any implementation honouring those
-    three is a valid backend.
+    and ``record_reminder(reminder)`` are the scan's dedupe
+    read/write on the reminders collection; ``get_reminder(key)``
+    and ``update_reminder(key, fields)`` are the sender's (day 3):
+    read the document to dedupe a redelivery, then flip it
+    ``pending`` → ``sent`` / ``failed``. Any implementation
+    honouring those five is a valid backend.
     """
 
     def list_upcoming(self, now):
@@ -98,6 +114,20 @@ class BookingStore:
 
     def record_reminder(self, reminder):
         """Store the reminder document (id = reminder_key)."""
+        raise NotImplementedError
+
+    def get_reminder(self, key):
+        """Return the reminder document for ``key``, or ``None``."""
+        raise NotImplementedError
+
+    def update_reminder(self, key, fields):
+        """Merge ``fields`` into the reminder document ``key``.
+
+        Raises if the document does not exist — the sender only
+        updates documents it has just read or recorded, so a
+        missing one is a bug or a race worth surfacing, not
+        silently creating a half-empty audit record.
+        """
         raise NotImplementedError
 
 
@@ -135,6 +165,17 @@ class InMemoryStore(BookingStore):
 
     def record_reminder(self, reminder):
         self._reminders[reminder["reminder_key"]] = reminder
+
+    def get_reminder(self, key):
+        reminder = self._reminders.get(key)
+        # A copy, so callers cannot mutate the stored document
+        # behind the store's back — Firestore would not let them.
+        return dict(reminder) if reminder is not None else None
+
+    def update_reminder(self, key, fields):
+        if key not in self._reminders:
+            raise KeyError(f"no reminder document: {key}")
+        self._reminders[key].update(fields)
 
     @property
     def recorded(self):
@@ -184,6 +225,15 @@ class FirestoreStore(BookingStore):
         self._db.collection(REMINDERS_COLLECTION).document(
             reminder["reminder_key"]
         ).set(reminder)
+
+    def get_reminder(self, key):
+        snapshot = self._db.collection(REMINDERS_COLLECTION).document(key).get()
+        return snapshot.to_dict() if snapshot.exists else None
+
+    def update_reminder(self, key, fields):
+        # Firestore update() raises NotFound on a missing document,
+        # which is the behaviour the seam promises.
+        self._db.collection(REMINDERS_COLLECTION).document(key).update(fields)
 
 
 class ReminderPublisher:
@@ -278,8 +328,9 @@ def _default_store():
 
 def _reset_local_store():
     """Drop the cached local store (tests only)."""
-    global _local_store
+    global _local_store, _local_sender
     _local_store = None
+    _local_sender = None
 
 
 def _default_publisher():
@@ -363,3 +414,46 @@ def send_booking_reminders(request, store=None, publisher=None):
         publisher if publisher is not None else _default_publisher(),
     )
     return json.dumps(summary), 200, {"Content-Type": "application/json"}
+
+
+def _default_sender():
+    """The default sender for the delivery function.
+
+    Logging by default — and, in this case, logging only: no
+    SMS/email provider account or credentials exist behind this
+    case, so the honest default sends nothing to anyone.
+    ``REMINDER_SENDER=provider`` selects the provider seam with no
+    provider wired, which raises ``SenderNotConfigured`` (transient,
+    so Pub/Sub redelivers) rather than pretending to send; wiring a
+    real provider is the deployment step that replaces that.
+    """
+    global _local_sender
+    if os.environ.get("REMINDER_SENDER") == "provider":
+        return sender_module.ProviderSender()
+    if os.environ.get("BOOKING_REMINDERS_USE_LOCAL"):
+        if _local_sender is None:
+            _local_sender = sender_module.LoggingSender()
+        return _local_sender
+    return sender_module.LoggingSender()
+
+
+@functions_framework.cloud_event
+def deliver_booking_reminder(cloud_event, store=None, sender=None):
+    """Pub/Sub entry point — subscribed to ``booking-reminders``.
+
+    All the behaviour (dedupe on the reminder key, poison acked,
+    transient failures raised so Pub/Sub redelivers, document
+    flipped ``pending`` → ``sent`` / ``failed``) lives in
+    ``sender.py``; this is only the wiring, kept in ``main.py``
+    because Cloud Functions looks for entry points there. Returns
+    the result dict for local runs and tests — the framework
+    ignores an event function's return value, and an exception is
+    what asks Pub/Sub to redeliver. ``store`` / ``sender`` are
+    injectable for tests; the defaults share the scan's store, so
+    locally the same in-memory reminders flip to ``sent``.
+    """
+    return sender_module.handle_pubsub_event(
+        cloud_event,
+        store if store is not None else _default_store(),
+        sender if sender is not None else _default_sender(),
+    )
