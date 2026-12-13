@@ -68,7 +68,7 @@ Pub/Sub topic ──> Cloud Function (2nd gen, event) deliver_booking_reminder
                        └──> Firestore reminders: pending → sent/failed
 ```
 
-## Files (day 3 of 5 — the sender)
+## Files (day 4 of 5 — deploy wiring)
 
 - `reminders.py` — the pure rules, no GCP imports: the two windows
   (24h, 2h), `parse_time` (ISO 8601 → aware UTC, naive read as
@@ -225,7 +225,7 @@ curl http://127.0.0.1:8080/   # twice: second call sends 0
   and statuses), a local run under the Functions Framework against
   the fakes, and a `--dry-run`-style summary print so the scan can
   be eyeballed before it ever touches GCP. Suite grows to 60 tests.
-- **Day 3 (this commit) — the sender:** a second function
+- **Day 3 — the sender:** a second function
   subscribed to `booking-reminders` that sends the message
   (logging sender first, SMS/email provider behind a seam), with
   redelivery safety — the reminder document flips `pending` →
@@ -233,10 +233,11 @@ curl http://127.0.0.1:8080/   # twice: second call sends 0
   already-finished key is a no-op, transient failures raise so
   Pub/Sub redelivers, and poison is acked. Suite grows to 86
   tests.
-- **Day 4 — deploy.sh + Scheduler + IAM:** the deploy script
-  (least-privilege runtime service account, Scheduler job every 15
-  minutes with an OIDC token, HTTP trigger), `--dry-run` mode and
-  tests, same pattern as the ImageResize day 4.
+- **Day 4 (this commit) — deploy.sh + Scheduler + IAM:** the deploy
+  script (least-privilege runtime service account, Scheduler job
+  every 15 minutes with an OIDC token, authenticated HTTP trigger,
+  sender `--retry`), `--dry-run` mode and tests, same pattern as
+  the ImageResize day 4. Suite grows to 92 tests.
 - **Day 5 — cost notes + finish:** cost at clinic volume
   (Scheduler + invocations + Firestore reads/writes + Pub/Sub
   publishes, with the free-tier arithmetic), failure modes
@@ -369,16 +370,52 @@ Scheduler job or deploy — the event shape is tested with a fake
 CloudEvent matching the Functions Framework contract, not a live
 delivery. That wiring is day 4.
 
+## 2026-12-14 — Day 4: deploy.sh + Scheduler + IAM
+
+Day 4 is the wiring that makes the previous three days a system:
+one script deploys both functions from this directory, creates the
+topic and the runtime service account if missing, and creates (or
+updates) the Cloud Scheduler job that calls the scan every 15
+minutes. Three decisions carry it. First, the HTTP scan is not
+public — `--no-allow-unauthenticated`, and the only invoker granted
+is the runtime service account, which is the identity Scheduler
+presents via OIDC. A reminder scan anyone can trigger is a spam
+button with a URL. Second, the sender deploys with `--retry`:
+day 3's sender raises on transient failures precisely so Pub/Sub
+redelivers, and without `--retry` that raise only logs — the code
+and the deploy flag are two halves of the same decision. Third,
+IAM stays least-privilege and stated in the script rather than
+left to gcloud side effects: `roles/datastore.user` (Firestore has
+no per-collection IAM for server clients, so this is the narrowest
+predefined document read/write role), `roles/pubsub.publisher` on
+the one topic rather than the project, and `roles/run.invoker` for
+the Scheduler identity. No Owner, no Editor, no `allUsers`.
+
+`--dry-run` prints every gcloud command and runs none, and
+`tests/test_deploy.py` asserts on that output: authenticated scan,
+sender `--retry`, 15-minute Sydney schedule with OIDC, and the
+absence of broad roles. The script does not enable APIs or create
+the Firestore database — preflight fails naming the missing API
+instead of failing mid-deploy.
+
+Honest limits: the script has not been run against a real GCP
+project — no topic, Scheduler job, or function exists yet, and the
+OIDC audience/URL shape is asserted from the documented gen2 form,
+not from a live deploy. The sender stays on the logging default;
+`REMINDER_SENDER` is deliberately not set by the script.
+
 ## Deploy
 
-Not yet — day 4 adds `deploy.sh`. The intended shape, for the
-record: two gen2 Python 3.12 functions from this one source
-directory in the Sydney region — `send-booking-reminders` (HTTP
-trigger, invoked by a Cloud Scheduler job every 15 minutes with an
-OIDC token for the runtime service account) and
-`deliver-booking-reminder` (subscribed to the `booking-reminders`
-topic). No real project id, topic or collection name is baked in —
-`BOOKINGS_COLLECTION`, `REMINDERS_COLLECTION`, `REMINDERS_TOPIC`
-and `GCP_PROJECT` all come from the environment, and the sender
-stays on the logging default unless `REMINDER_SENDER=provider` is
-set with a real provider wired behind it.
+```bash
+PROJECT_ID=my-gcp-project ./deploy.sh --dry-run   # print, run nothing
+PROJECT_ID=my-gcp-project ./deploy.sh             # deploy for real
+```
+
+Two gen2 Python 3.12 functions in `australia-southeast1` (Sydney):
+`send-booking-reminders` (HTTP, authenticated, Scheduler every 15
+minutes with OIDC) and `deliver-booking-reminder` (Pub/Sub topic
+`booking-reminders`, `--retry`). Enable Cloud Functions, Cloud Run,
+Cloud Scheduler, Pub/Sub, Eventarc, Cloud Build and Firestore
+first, and create Firestore in Native mode in the same region. No
+real project id is baked in; `GCP_PROJECT` and `REMINDERS_TOPIC`
+are set from the script's environment.
