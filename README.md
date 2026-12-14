@@ -23,7 +23,7 @@ does for a real user and what it honestly costs.
   + least-privilege IAM + `--retry` so transient failures
   redeliver; cost notes close the case. The deploy script has not
   been run against a real project yet.
-- `03 - CloudFunctions-BookingReminders` — **day 4 of 5.**
+- `03 - CloudFunctions-BookingReminders` — **finished, 5/5.**
   Scheduled booking reminders for the physio clinic: a Cloud
   Scheduler job calls an HTTP function every 15 minutes, which
   scans Firestore `bookings` for appointments in the next 24
@@ -32,11 +32,13 @@ does for a real user and what it honestly costs.
   Firestore so it is never sent twice. A second, Pub/Sub-triggered
   function delivers through a sender seam (logging by default) and
   flips each reminder `pending` → `sent` / `failed`, so redelivery
-  never contacts a patient twice. Day 4 adds `deploy.sh`:
-  authenticated HTTP scan, Scheduler OIDC, sender `--retry`,
-  least-privilege IAM, `--dry-run` + tests. The deploy script has
-  not been run against a real project yet; cost notes close the
-  case on day 5.
+  never contacts a patient twice. `deploy.sh` wires the
+  authenticated HTTP scan, Scheduler OIDC, sender `--retry` and
+  least-privilege IAM; day 5 closes with cost notes and a tested
+  estimator (Firestore reads from rescanning are the meter that
+  moves; $0 at clinic volume under the stated free-tier
+  assumptions) plus failure modes. The deploy script has not
+  been run against a real project yet.
 
 ## How the cases are built
 

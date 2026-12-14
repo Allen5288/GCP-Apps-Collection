@@ -68,7 +68,7 @@ Pub/Sub topic ──> Cloud Function (2nd gen, event) deliver_booking_reminder
                        └──> Firestore reminders: pending → sent/failed
 ```
 
-## Files (day 4 of 5 — deploy wiring)
+## Files (day 5 of 5 — cost notes, case finished)
 
 - `reminders.py` — the pure rules, no GCP imports: the two windows
   (24h, 2h), `parse_time` (ISO 8601 → aware UTC, naive read as
@@ -171,6 +171,17 @@ Pub/Sub topic ──> Cloud Function (2nd gen, event) deliver_booking_reminder
   same summaries over HTTP, and the standalone
   `scripts/smoke_test.py` computes its expected summaries
   (regression test for the `main`-module shadowing bug).
+- `cost_estimate.py` — the day 5 estimator, stdlib-only: exact
+  monthly volumes from the architecture (96 scans/day, two
+  windows, two dedupe gets per listed booking per scan) times
+  caller-supplied rates and free allowances. Every default rate
+  is an assumption to verify, execution seconds are assumed not
+  measured, and vCPU-time is excluded — see the day 5 section.
+  `python cost_estimate.py --bookings-per-day 200` prints a report.
+- `tests/test_cost_estimate.py` — 16 tests pinning the volume
+  arithmetic: the scan floor, the 288-reads-per-booking rescan
+  cost, late bookings scanned fewer times, reads spilling past
+  the assumed free quota first, retries, and invalid inputs.
 - `.gitignore` — `__pycache__/`, `*.pyc`, `.venv/`, `.pytest_cache/`,
   plus `seed_bookings.json` — the generated seed file goes stale
   within a day, so it is never committed.
@@ -181,7 +192,7 @@ Pub/Sub topic ──> Cloud Function (2nd gen, event) deliver_booking_reminder
 cd "03 - CloudFunctions-BookingReminders"
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python -m pytest tests/ -v   # 86 tests, no GCP credentials needed
+python -m pytest tests/ -v   # 108 tests, no GCP credentials needed
 ```
 
 Dry-run the scan against the seed, before anything is served:
@@ -233,16 +244,17 @@ curl http://127.0.0.1:8080/   # twice: second call sends 0
   already-finished key is a no-op, transient failures raise so
   Pub/Sub redelivers, and poison is acked. Suite grows to 86
   tests.
-- **Day 4 (this commit) — deploy.sh + Scheduler + IAM:** the deploy
+- **Day 4 — deploy.sh + Scheduler + IAM:** the deploy
   script (least-privilege runtime service account, Scheduler job
   every 15 minutes with an OIDC token, authenticated HTTP trigger,
   sender `--retry`), `--dry-run` mode and tests, same pattern as
   the ImageResize day 4. Suite grows to 92 tests.
-- **Day 5 — cost notes + finish:** cost at clinic volume
-  (Scheduler + invocations + Firestore reads/writes + Pub/Sub
-  publishes, with the free-tier arithmetic), failure modes
-  (missed scan, clock skew, Firestore eventual consistency on the
-  dedupe read), and the case is finished.
+- **Day 5 (this commit) — cost notes + finish:** cost at clinic
+  volume (Scheduler + invocations + Firestore reads/writes +
+  Pub/Sub publishes, with the free-tier arithmetic and a tested
+  estimator), failure modes (missed scan, clock skew, concurrent
+  scans racing the dedupe read), and the case is finished.
+  Suite grows to 108 tests.
 
 ## 2026-12-11 — Day 1: scaffold
 
@@ -403,6 +415,140 @@ project — no topic, Scheduler job, or function exists yet, and the
 OIDC audience/URL shape is asserted from the documented gen2 form,
 not from a live deploy. The sender stays on the logging default;
 `REMINDER_SENDER` is deliberately not set by the script.
+
+## 2026-12-15 — Day 5: cost notes + failure modes + case finished
+
+### What it costs at clinic volume (assumptions — verify pricing)
+
+Nothing here is a measured bill. `deploy.sh` has not been run
+against a real project, so there is no deployed function, no
+execution-time metric and no invoice to calibrate against. What
+can be stated exactly is the *volume* each meter sees, because
+that follows from the architecture; the prices multiplied into
+those volumes are assumptions to verify against current Google
+Cloud pricing for `australia-southeast1` (Sydney, a Tier 2
+region) before quoting anyone. `cost_estimate.py` does this
+arithmetic with the rates and free allowances as replaceable
+inputs, and its tests pin the volumes.
+
+Assumed inputs: 30-day month; every booking confirmed, made at
+least 24 hours ahead, and reminded in both windows; 256Mi
+functions (the `deploy.sh` default) running an assumed 1 s per
+scan and 0.5 s per sender delivery (not measured); ~1 KiB
+Pub/Sub payloads; no retries. Assumed rates/free allowances, all
+to verify: function requests $0.40/million after 2M free,
+memory-time $0.0000025/GiB-second after 360,000 GiB-seconds
+free, Firestore reads $0.03/100k after 50,000/day free, writes
+$0.09/100k after 20,000/day free, Pub/Sub ~$40/TiB after
+10 GiB free, Scheduler $0.10/job-month after 3 jobs free.
+vCPU-time is excluded — the vCPU allocated to a 256Mi gen2
+function is platform-set — so totals understate slightly; at
+these volumes it cannot change the conclusion. SMS/email
+provider charges are also excluded: no provider is wired, and
+per-message provider pricing would dwarf everything below.
+
+The volume story has one surprise. The scan floor is set by the
+clock, not the clinic: Scheduler fires 96 times a day, 2,880
+scans a month, even with zero bookings. But the meter that
+actually moves is Firestore reads. A booking enters the scan's
+24-hour query window a day before it starts and is re-read on
+every scan until it starts — up to 96 list reads — and
+`run_reminders` also does two `reminder_exists` document gets
+(one per window) for every listed booking on every scan. One
+booking therefore costs up to 96 × (1 + 2) = 288 reads before
+its appointment, plus one sender get per reminder. Invocations
+are trivial by comparison.
+
+| Bookings/day | Reminders/mo | Function requests | GiB-seconds | Firestore reads | Writes | Assumed cost |
+| --- | --- | --- | --- | --- | --- | --- |
+| 10 | 600 | 3,480 | 795 | 87,000 | 1,200 | $0 (inside assumed free tier) |
+| 40 | 2,400 | 5,280 | 1,020 | 348,000 | 4,800 | $0 |
+| 200 | 12,000 | 14,880 | 2,220 | 1,740,000 | 24,000 | ~$0.07/mo |
+| 1,000 | 60,000 | 62,880 | 8,220 | 8,700,000 | 120,000 | ~$2.16/mo |
+
+(Produced with `python cost_estimate.py --bookings-per-day N`;
+Pub/Sub volume is 0.002 GiB/month at 40 bookings/day, nowhere
+near its assumed free allowance, and one Scheduler job sits
+inside its assumed free three.)
+
+So at single-clinic volume the GCP side is $0 under the assumed
+free allowances, and reads are the first meter to spill — at
+200 bookings/day they pass the assumed 50,000/day quota while
+requests and memory-time are still two orders of magnitude
+inside theirs. Two honest caveats on the free-tier arithmetic:
+Firestore's quota is daily, so a clinic whose bookings cluster
+(quiet Sundays, brutal Mondays) can spill on a busy day while
+the monthly total looks safe; and the 288-reads figure is an
+upper bound — a booking made 3 hours ahead is only scanned
+~12 times. `cost_estimate.py --scans-per-booking` models that.
+
+If reads ever mattered, the levers in order: check
+`reminder_exists` only for the window that is actually due
+instead of both windows on every scan (removes two-thirds of
+the reads); store a `next_reminder_at` on the booking and query
+only bookings whose next reminder is due (removes the rescan
+almost entirely, at the cost of keeping that field correct on
+every booking write and a composite index); or scan less often
+(30 minutes halves reads and doubles worst-case reminder
+lateness). None is worth doing at clinic volume — the current
+shape keeps the rule in one pure function — but the first is a
+small, safe change the day a second clinic joins.
+
+### Failure modes, stated plainly
+
+- **Missed scan.** There is no catch-up queue; "due" is judged
+  against the live clock. A Scheduler/function outage that
+  covers the 24h window still leaves the 2h reminder, which is
+  the safety net working as designed. An outage covering the
+  whole 2h window up to the appointment start loses that
+  reminder entirely — a booking starting now is deliberately
+  not due, so nothing sends late. The 15-minute cadence bounds
+  ordinary lateness to 15 minutes; it does not bound an outage.
+- **Clock skew and timezones.** The scan trusts the function's
+  UTC clock and each booking's stored `start_time`. A naive
+  timestamp (no offset) is read as UTC by `parse_time`, so a
+  booking written as Sydney local time without an offset would
+  be reminded 10–11 hours early or late depending on direction.
+  The contract is: store ISO 8601 with an offset. Nothing in
+  this case validates that the booking writer honours it.
+- **Concurrent scans racing the dedupe read.** The dedupe is
+  check-then-publish-then-record, which is not atomic. Two
+  overlapping scans (a Scheduler retry while a slow scan is
+  still running) can both see "not sent" and both publish. The
+  sender then dedupes on the reminder document, and the
+  provider seam passes the reminder key as its idempotency key,
+  so the patient still gets one message — but only if the
+  provider honours idempotency keys, and two concurrent sender
+  deliveries of the same key can still both send before either
+  marks `sent`. At 96 scans a day with sub-second scans this
+  window is tiny; it is not zero, and a transactional
+  create-if-absent on the reminder document is the fix if it
+  ever matters.
+- **Publish succeeds, record fails.** The scan counts an error
+  and the next scan republishes; the sender records the payload
+  itself if the document is missing, so the reminder is not
+  lost — the ordering favours a possible duplicate (deduped
+  downstream) over a silent loss.
+- **The sender still only logs.** `REMINDER_SENDER` is unset by
+  `deploy.sh` and no provider account exists behind this case,
+  so a real deploy today would scan, publish, "deliver" to a log
+  line and mark reminders `sent` without contacting anyone.
+  Wiring a provider — and paying its per-message price, the
+  real cost of this system — is the step between this case and
+  a clinic using it.
+
+### Case finished
+
+Five commits: pure rules and seams, seed + local smoke test,
+the redelivery-safe sender, `deploy.sh` with authenticated
+Scheduler trigger and least-privilege IAM, and these cost notes
+with a tested estimator. The suite is 108 tests (107 passing
+plus the Functions Framework server test, which skips when the
+framework is not installed). Honest limits, unchanged from day
+4: the deploy script has not been run against a real GCP
+project — no function, topic, Scheduler job or Firestore
+collection exists yet, execution seconds and prices above are
+assumptions to verify, and no patient has been contacted.
 
 ## Deploy
 
