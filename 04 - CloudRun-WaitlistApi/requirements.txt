@@ -1,0 +1,6 @@
+# WaitlistApi on GCP — Cloud Run, Python 3.12.
+# The HTTP layer is stdlib-only (see main.py), so the only runtime
+# dependency is the Firestore client, pinned to the same version as
+# the 00 and 03 cases (2.19.0). It is imported lazily in main.py,
+# so the tests never need it installed.
+google-cloud-firestore==2.19.0
