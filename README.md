@@ -39,6 +39,16 @@ does for a real user and what it honestly costs.
   moves; $0 at clinic volume under the stated free-tier
   assumptions) plus failure modes. The deploy script has not
   been run against a real project yet.
+- `04 - CloudRun-WaitlistApi` — **in progress, 1/5.**
+  Waitlist for the physio clinic's fully-booked days, on Cloud
+  Run + Firestore: a patient joins the queue for a service on a
+  preferred date and is told their position, reception lists the
+  queue in order when a slot frees up, cancelling moves everyone
+  behind up. Position is derived from join order on every read
+  (never stored), and joining is idempotent by a deterministic
+  document id. Day 1 is the scaffold — pure rules, stdlib HTTP
+  handler, Firestore seam with in-memory fake, 21 tests. Nothing
+  is deployed yet; the container and `deploy.sh` are day 4.
 
 ## How the cases are built
 
