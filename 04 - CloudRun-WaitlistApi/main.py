@@ -1,4 +1,4 @@
-"""Clinic waitlist API — Cloud Run entry point (day 1).
+"""Clinic waitlist API — Cloud Run entry point (day 2: offer flow).
 
 Cloud Run runs a container that listens on $PORT; day 4 adds the
 Dockerfile and deploy.sh. Day 1 keeps the transport thin and
@@ -24,9 +24,13 @@ from waitlist import (
     SERVICES,
     ValidationError,
     build_entry,
+    make_offer,
+    next_waiting,
+    offer_expired,
     position_of,
     queue_for,
     validate_join,
+    validate_offer,
     with_positions,
 )
 
@@ -129,12 +133,60 @@ def handle_request(
         existing = store.get(entry_id)
         if existing is None:
             return 404, {"error": "waitlist entry not found"}
-        if existing.get("status") != "waiting":
+        if existing.get("status") not in ("waiting", "offered"):
             return 200, _public(existing, None)  # already out; idempotent
         cancelled = {**existing, "status": "cancelled",
                      "cancelled_at": now.astimezone(timezone.utc).isoformat()}
         store.put(cancelled)
         return 200, _public(cancelled, None)
+
+    # Day 2 offer flow: offer -> accept (booked) / decline /
+    # expire, each step moving reception to the next person.
+    if method == "POST" and path.startswith("/waitlist/"):
+        parts = path.removeprefix("/waitlist/").split("/")
+        if len(parts) != 2 or parts[1] not in ("offer", "accept", "decline"):
+            return 404, {"error": "not found"}
+        entry_id, action = parts
+        existing = store.get(entry_id)
+        if existing is None:
+            return 404, {"error": "waitlist entry not found"}
+        # Lazy expiry first: a lapsed offer is out of the queue
+        # before any action is judged against it.
+        if offer_expired(existing, now=now):
+            expired = {**existing, "status": "expired",
+                       "expired_at": now.astimezone(timezone.utc).isoformat()}
+            store.put(expired)
+            nxt = next_waiting(store.list_all(), expired)
+            return 409, {"error": "offer has expired", "entry": _public(expired, None),
+                         "next": _public(nxt, 1) if nxt else None}
+        if action == "offer":
+            if existing.get("status") != "waiting":
+                return 409, {"error": f"entry is {existing.get('status')}, not waiting"}
+            head = next_waiting(store.list_all(), existing)
+            if head is None or head["id"] != entry_id:
+                return 409, {"error": "only the head of the queue can be offered a slot",
+                             "next": _public(head, 1) if head else None}
+            try:
+                minutes = validate_offer(body)
+            except ValidationError as exc:
+                return 400, {"error": str(exc)}
+            offered = make_offer(existing, now=now, minutes=minutes)
+            store.put(offered)
+            return 200, _public(offered, None)
+        # accept / decline both need a live offer.
+        if existing.get("status") != "offered":
+            return 409, {"error": f"entry is {existing.get('status')}, not offered"}
+        if action == "accept":
+            booked = {**existing, "status": "booked",
+                      "booked_at": now.astimezone(timezone.utc).isoformat()}
+            store.put(booked)
+            return 200, _public(booked, None)
+        declined = {**existing, "status": "declined",
+                    "declined_at": now.astimezone(timezone.utc).isoformat()}
+        store.put(declined)
+        nxt = next_waiting(store.list_all(), declined)
+        return 200, {"entry": _public(declined, None),
+                     "next": _public(nxt, 1) if nxt else None}
 
     return 404, {"error": "not found"}
 

@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 SERVICES = ("physio", "massage", "pilates", "hydrotherapy")
-STATUSES = ("waiting", "offered", "cancelled", "booked")
+STATUSES = ("waiting", "offered", "cancelled", "booked", "declined", "expired")
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -109,3 +109,61 @@ def position_of(entries: list[dict], entry: dict) -> int | None:
         if item["id"] == entry["id"]:
             return item["position"]
     return None
+
+
+# --- Day 2: offer flow -------------------------------------------------
+# When a slot frees up reception offers it to the head of the
+# queue only — offering down the list while the head still waits
+# is how a waitlist stops being fair. An offer carries an expiry;
+# accepting inside it books the slot, declining or letting it
+# lapse takes that entry out of the queue so the next person can
+# be offered. Expiry is lazy: nothing sweeps in the background,
+# the lapse is applied when the entry is next touched, which is
+# honest for a scale-to-zero service with no always-on worker.
+
+DEFAULT_OFFER_MINUTES = 120
+MIN_OFFER_MINUTES = 5
+MAX_OFFER_MINUTES = 24 * 60
+
+
+def validate_offer(payload: object) -> int:
+    """Return the offer window in minutes (default two hours)."""
+    if payload is None:
+        return DEFAULT_OFFER_MINUTES
+    if not isinstance(payload, dict):
+        raise ValidationError("body must be a JSON object")
+    unknown = set(payload) - {"expires_in_minutes"}
+    if unknown:
+        raise ValidationError(f"unknown field: {sorted(unknown)[0]}")
+    minutes = payload.get("expires_in_minutes", DEFAULT_OFFER_MINUTES)
+    if not isinstance(minutes, int) or isinstance(minutes, bool) or not (
+        MIN_OFFER_MINUTES <= minutes <= MAX_OFFER_MINUTES
+    ):
+        raise ValidationError(
+            f"expires_in_minutes must be an integer between "
+            f"{MIN_OFFER_MINUTES} and {MAX_OFFER_MINUTES}"
+        )
+    return minutes
+
+
+def make_offer(entry: dict, *, now: datetime, minutes: int) -> dict:
+    expires = now.astimezone(timezone.utc) + timedelta(minutes=minutes)
+    return {
+        **entry,
+        "status": "offered",
+        "offered_at": now.astimezone(timezone.utc).isoformat(),
+        "offer_expires_at": expires.isoformat(),
+    }
+
+
+def offer_expired(entry: dict, *, now: datetime) -> bool:
+    raw = entry.get("offer_expires_at")
+    if entry.get("status") != "offered" or not raw:
+        return False
+    return datetime.fromisoformat(raw) <= now.astimezone(timezone.utc)
+
+
+def next_waiting(entries: list[dict], entry: dict) -> dict | None:
+    """Head of the same queue after this entry leaves it."""
+    queue = queue_for(entries, entry["service"], entry["preferred_date"])
+    return queue[0] if queue else None
