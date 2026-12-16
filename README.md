@@ -39,7 +39,7 @@ does for a real user and what it honestly costs.
   moves; $0 at clinic volume under the stated free-tier
   assumptions) plus failure modes. The deploy script has not
   been run against a real project yet.
-- `04 - CloudRun-WaitlistApi` — **in progress, 1/5.**
+- `04 - CloudRun-WaitlistApi` — **in progress, 2/5.**
   Waitlist for the physio clinic's fully-booked days, on Cloud
   Run + Firestore: a patient joins the queue for a service on a
   preferred date and is told their position, reception lists the

@@ -51,7 +51,7 @@ Patient / reception ──> Cloud Run service (container, $PORT)
                                    queue order derived on read)
 ```
 
-## Files (day 1 of 5 — scaffold)
+## Files (day 2 of 5 — offer flow)
 
 - `waitlist.py` — the pure rules, no GCP imports: the service
   allowlist, `validate_join` (name, email, service, preferred date
@@ -67,6 +67,11 @@ Patient / reception ──> Cloud Run service (container, $PORT)
 - `requirements.txt` — only `google-cloud-firestore==2.19.0`, the
   same pin as the 00 and 03 cases; imported lazily, so tests never
   need it installed.
+- `tests/test_offer.py` — 7 tests for the offer flow (head-only
+  offer, window validation, accept, decline-to-next, lazy
+  expiry, cancel-while-offered).
+- `seed.py` — seeds three example patients against a locally
+  running server and walks offer → decline → offer → accept.
 - `tests/test_waitlist.py` — 13 tests for the pure rules.
 - `tests/test_main.py` — 8 tests for the handler (join, idempotent
   re-join, queue order, cancel-moves-everyone-up, rejoin-to-back,
@@ -80,7 +85,7 @@ Patient / reception ──> Cloud Run service (container, $PORT)
 cd "04 - CloudRun-WaitlistApi"
 python -m venv .venv && source .venv/bin/activate
 pip install pytest
-python -m pytest tests/ -v   # 21 tests, no GCP credentials needed
+python -m pytest tests/ -v   # 28 tests, no GCP credentials needed
 
 WAITLIST_USE_LOCAL=1 python main.py   # serves on :8080
 curl -X POST localhost:8080/waitlist -H 'Content-Type: application/json' \
@@ -90,14 +95,11 @@ curl 'localhost:8080/waitlist?service=physio&preferred_date=2026-12-20'
 
 ## 5-day plan
 
-- **Day 1 (this commit) — scaffold:** pure waitlist rules, the
+- **Day 1 — scaffold:** pure waitlist rules, the
   HTTP handler with join/list/cancel/health, Firestore seam with
   in-memory fake, 21 tests, README with the plan.
-- **Day 2 — offer flow:** when a slot frees up, reception offers it
-  to the head of the queue (`POST /waitlist/<id>/offer` with an
-  expiry); accepting marks the entry `booked`, declining or letting
-  it expire moves to the next person. Seed data + a local smoke
-  test against the real server.
+- **Day 2 (this commit) — offer flow:** done, see the dated
+  section below.
 - **Day 3 — expiry and fairness:** stale entries (preferred date
   passed) drop out of the queue; one active offer per
   service+date; the rules for who is next when an offer lapses.
@@ -143,3 +145,30 @@ will state plainly and a real clinic deployment would need to fix
 before use. No patient has been contacted; the offer flow that
 would notify the head of the queue is day 2, and even then the
 notification itself stays behind a logging seam in this case.
+
+## 2026-12-17 — Day 2: offer flow
+
+Commit 2 of 5. When a slot frees up, reception offers it to the
+head of the queue and nobody else: `POST /waitlist/<id>/offer`
+with an optional `expires_in_minutes` (5 to 1440, default 120)
+returns `409` naming the head if the entry is not first, because
+offering down the list while the head still waits is how a
+waitlist stops being fair. `POST /waitlist/<id>/accept` inside
+the window marks the entry `booked`; `POST /waitlist/<id>/decline`
+marks it `declined` and names the next person, so reception's
+next call is in the same response. Expiry is lazy — there is no
+background sweeper on a scale-to-zero service — so a lapsed offer
+is applied when the entry is next touched: accepting late
+returns `409`, marks the entry `expired`, and names who is next.
+An offered patient can still cancel outright. `seed.py` seeds
+three example patients against a locally running server and
+walks offer, decline, offer, accept end to end.
+
+Honest limits: still nothing deployed and no authentication, so
+anyone who can reach the service could offer or accept on a
+patient's behalf — stated plainly for day 5, and a real clinic
+deployment needs auth first. No notification is sent; reception
+still makes the call, the API only keeps the order and the
+deadline. One active offer per service+date is day 3's fairness
+rule; today two different queues can each hold an offer, and the
+same queue cannot be offered past its head.
