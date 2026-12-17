@@ -45,28 +45,37 @@ Patient / reception ──> Cloud Run service (container, $PORT)
                              │  POST   /waitlist          join (idempotent)
                              │  GET    /waitlist?service=&preferred_date=
                              │  DELETE /waitlist/<id>     cancel
+                             │  POST   /waitlist/<id>/offer|accept|decline
                              │  GET    /health
                              └──> Firestore collection `waitlist`
                                   (one document per entry;
-                                   queue order derived on read)
+                                   queue order derived on read;
+                                   expiry swept lazily per request)
 ```
 
-## Files (day 2 of 5 — offer flow)
+## Files (day 3 of 5 — expiry and fairness)
 
 - `waitlist.py` — the pure rules, no GCP imports: the service
   allowlist, `validate_join` (name, email, service, preferred date
   not in the past), the deterministic `entry_id`, `build_entry`,
-  and the queue maths (`queue_for`, `with_positions`,
-  `position_of`).
+  the queue maths (`queue_for`, `with_positions`, `position_of`),
+  the offer window, and the day 3 expiry rules (`is_stale`,
+  `sweep_expired`, `active_offer`).
 - `main.py` — `handle_request(method, path, body, store)` is the
   whole API surface, stdlib-only, so tests need no server; running
   the file serves it with `http.server` on `$PORT` (default 8080)
   for local use. `InMemoryStore` is the fake; `FirestoreStore` is
   the real client, imported lazily. `WAITLIST_USE_LOCAL=1` forces
-  the in-memory store.
+  the in-memory store. Each waitlist request first sweeps stale
+  and lapsed entries, and the offer route enforces one active
+  offer per service+date.
 - `requirements.txt` — only `google-cloud-firestore==2.19.0`, the
   same pin as the 00 and 03 cases; imported lazily, so tests never
   need it installed.
+- `tests/test_expiry_fairness.py` — 9 tests for day 3 (stale queue
+  drops out, sweep leaves history alone, one active offer per
+  service+date, other queues unaffected, lapsed offer frees the
+  next person, stale accept/offer, rejoin-to-back after a lapse).
 - `tests/test_offer.py` — 7 tests for the offer flow (head-only
   offer, window validation, accept, decline-to-next, lazy
   expiry, cancel-while-offered).
@@ -85,7 +94,7 @@ Patient / reception ──> Cloud Run service (container, $PORT)
 cd "04 - CloudRun-WaitlistApi"
 python -m venv .venv && source .venv/bin/activate
 pip install pytest
-python -m pytest tests/ -v   # 28 tests, no GCP credentials needed
+python -m pytest tests/ -v   # 37 tests, no GCP credentials needed
 
 WAITLIST_USE_LOCAL=1 python main.py   # serves on :8080
 curl -X POST localhost:8080/waitlist -H 'Content-Type: application/json' \
@@ -98,11 +107,9 @@ curl 'localhost:8080/waitlist?service=physio&preferred_date=2026-12-20'
 - **Day 1 — scaffold:** pure waitlist rules, the
   HTTP handler with join/list/cancel/health, Firestore seam with
   in-memory fake, 21 tests, README with the plan.
-- **Day 2 (this commit) — offer flow:** done, see the dated
-  section below.
-- **Day 3 — expiry and fairness:** stale entries (preferred date
-  passed) drop out of the queue; one active offer per
-  service+date; the rules for who is next when an offer lapses.
+- **Day 2 — offer flow:** done, see the dated section below.
+- **Day 3 (this commit) — expiry and fairness:** done, see the
+  dated section below.
 - **Day 4 — Dockerfile + deploy.sh + IAM:** a slim Python
   container listening on `$PORT`, `gcloud run deploy` in Sydney
   (`australia-southeast1`) with `--min-instances=0` (scale to
@@ -172,3 +179,46 @@ still makes the call, the API only keeps the order and the
 deadline. One active offer per service+date is day 3's fairness
 rule; today two different queues can each hold an offer, and the
 same queue cannot be offered past its head.
+
+## 2026-12-18 — Day 3: expiry and fairness
+
+Commit 3 of 5. Day 2 left a fairness hole: once the head is
+offered, the next person becomes head of the *waiting* queue and
+could be offered the same slot, so two people would each believe
+the slot is theirs to take. Now at most one active offer exists
+per service+date — offering anyone else in that queue returns
+`409` naming who holds the offer, and the queue listing shows
+the holder in an `offered` field alongside the waiting list.
+Different services or dates are different slots, so they hold
+their offers independently. The active offer must resolve first:
+accept, decline or cancel frees the slot for the head of the
+waiting queue, which is the same "who is next" answer in every
+case, derived from join order rather than a stored pointer.
+
+Expiry is now swept on every waitlist request, not only when the
+expired entry itself is touched. A waiting or offered entry
+whose preferred date has passed expires with
+`expired_reason: preferred_date_passed` instead of sitting at the
+head of a queue for a day that is gone; a lapsed offer expires
+with `expired_reason: offer_lapsed` and frees the next person
+immediately, so reception can offer them directly without first
+prodding the lapsed entry. Booked, cancelled and declined
+entries are history and the sweep never rewrites them. Rejoining
+after a lapse is a fresh entry at the back of the queue — the
+fair outcome, same as rejoining after cancelling. The sweep
+rides on the `list_all` stream each request already makes, with
+a write only for entries that actually expire, so it needs no
+background worker and no new index at clinic volume.
+
+Honest limits: still nothing deployed — no Cloud Run service,
+container or Firestore collection (day 4) — and still no
+authentication, so anyone who can reach the service could join,
+offer or accept on a patient's behalf; a real clinic deployment
+needs auth before use, and day 5 states this in the failure
+modes. Expiry is lazy, so a stale entry only flips to `expired`
+when a request next touches the store; between requests the
+stored status can lag reality, which is the deliberate trade for
+scale-to-zero. "Preferred date has passed" is judged on the
+server's UTC date, so a Sydney clinic's day boundary is off by
+the UTC offset until day 5's timezone discussion. No
+notification is sent; reception still makes the call.
