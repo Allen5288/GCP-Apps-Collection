@@ -167,3 +167,96 @@ def next_waiting(entries: list[dict], entry: dict) -> dict | None:
     """Head of the same queue after this entry leaves it."""
     queue = queue_for(entries, entry["service"], entry["preferred_date"])
     return queue[0] if queue else None
+
+
+# --- Day 3: expiry and fairness ----------------------------------------
+# Two ways an entry stops being live, both applied lazily on the
+# next request that touches the store (still no background worker
+# on a scale-to-zero service):
+#
+# - Stale: the preferred date has passed. A waiting or offered
+#   entry for yesterday can never be booked, so it expires rather
+#   than sitting at the head of a queue reception still reads.
+# - Lapsed: an offer window ran out (day 2). Day 3 applies the
+#   lapse on any touch, not only when that entry is acted on, so
+#   reception can offer the next person directly.
+#
+# Fairness rule: at most one active offer per service+date. Day 2
+# only offered the head, but once the head is offered the next
+# person becomes head of the *waiting* queue and could be offered
+# the same slot too — two people told the slot is theirs to take.
+# The active offer has to resolve (accept, decline, cancel or
+# lapse) before anyone else in that queue is offered. Different
+# services or dates are different slots, so they hold their own
+# offers independently. Who is next when an offer lapses is not a
+# special case: the lapsed entry leaves the queue and the head of
+# the remaining waiting queue is next, in join order; rejoining
+# after a lapse is a fresh entry at the back.
+
+EXPIRED_PREFERRED_DATE_PASSED = "preferred_date_passed"
+EXPIRED_OFFER_LAPSED = "offer_lapsed"
+
+
+def is_stale(entry: dict, *, today: date) -> bool:
+    """True if a live entry's preferred date is before today."""
+    if entry.get("status") not in ("waiting", "offered"):
+        return False
+    try:
+        preferred = date.fromisoformat(entry.get("preferred_date", ""))
+    except ValueError:
+        return False
+    return preferred < today
+
+
+def expire_entry(entry: dict, *, now: datetime, reason: str) -> dict:
+    return {
+        **entry,
+        "status": "expired",
+        "expired_at": now.astimezone(timezone.utc).isoformat(),
+        "expired_reason": reason,
+    }
+
+
+def sweep_expired(entries: list[dict], *, now: datetime) -> list[dict]:
+    """Updated copies of every entry that should expire at ``now``.
+
+    Pure: the caller persists the returned entries. Stale wins
+    over lapsed when both apply — the date passing is the reason
+    the slot is gone. Booked, cancelled, declined and already
+    expired entries are history and are never rewritten.
+    """
+    updated = []
+    for entry in sorted(entries, key=lambda e: (e.get("joined_at", ""), e.get("id", ""))):
+        if is_stale(entry, today=now.date()):
+            updated.append(
+                expire_entry(entry, now=now, reason=EXPIRED_PREFERRED_DATE_PASSED)
+            )
+        elif offer_expired(entry, now=now):
+            updated.append(expire_entry(entry, now=now, reason=EXPIRED_OFFER_LAPSED))
+    return updated
+
+
+def active_offer(
+    entries: list[dict],
+    service: str,
+    preferred_date: str,
+    *,
+    now: datetime | None = None,
+) -> dict | None:
+    """The live offer for one service+date, or None.
+
+    A lapsed or stale offer is not active even if the sweep has
+    not persisted its expiry yet, so callers can ask before or
+    after sweeping and get the same answer.
+    """
+    offered = [
+        e
+        for e in entries
+        if e.get("service") == service
+        and e.get("preferred_date") == preferred_date
+        and e.get("status") == "offered"
+        and (now is None or not offer_expired(e, now=now))
+        and (now is None or not is_stale(e, today=now.date()))
+    ]
+    offered.sort(key=lambda e: (e.get("joined_at", ""), e.get("id", "")))
+    return offered[0] if offered else None
