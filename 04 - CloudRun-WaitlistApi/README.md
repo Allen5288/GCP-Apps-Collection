@@ -53,7 +53,7 @@ Patient / reception ──> Cloud Run service (container, $PORT)
                                    expiry swept lazily per request)
 ```
 
-## Files (day 4 of 5 — Dockerfile, deploy.sh and IAM)
+## Files (day 5 of 5 — finished: cost model and failure modes)
 
 - `waitlist.py` — the pure rules, no GCP imports: the service
   allowlist, `validate_join` (name, email, service, preferred date
@@ -85,6 +85,15 @@ Patient / reception ──> Cloud Run service (container, $PORT)
   zero), `--max-instances=5`, 256Mi/1 CPU, concurrency 10, a
   least-privilege runtime service account and `--dry-run` mode.
   Private by default (`--no-allow-unauthenticated`); see Deploy.
+- `cost_estimate.py` — day 5 monthly cost estimator, stdlib-only:
+  exact request/read/write volumes from the `main.py` request
+  paths, multiplied by clearly-labelled assumed rates and free
+  allowances the caller can replace. Not copied into the image
+  (the Dockerfile copies only the three runtime modules).
+- `tests/test_cost_estimate.py` — 11 tests for the estimator
+  (clinic defaults at $0 under the stated assumptions, per-route
+  read arithmetic, collection size driving reads, retained
+  history crossing the free tier, caller-supplied rates).
 - `tests/test_config.py` — 25 tests for env validation (defaults,
   bad `PORT`, `WAITLIST_USE_LOCAL` typos, collection/project
   shapes, the exact env `deploy.sh` sets).
@@ -118,7 +127,8 @@ Patient / reception ──> Cloud Run service (container, $PORT)
 cd "04 - CloudRun-WaitlistApi"
 python -m venv .venv && source .venv/bin/activate
 pip install pytest
-python -m pytest tests/ -v   # 73 tests, no GCP credentials needed
+python -m pytest tests/ -v   # 84 tests, no GCP credentials needed
+python cost_estimate.py      # clinic-volume cost estimate, see Cost
 
 WAITLIST_USE_LOCAL=1 python main.py   # serves on :8080
 curl -X POST localhost:8080/waitlist -H 'Content-Type: application/json' \
@@ -171,7 +181,7 @@ authentication yet, and the queue listing carries names and
 emails, so only identities granted `roles/run.invoker` can call
 it at all. `ALLOW_UNAUTHENTICATED=1` makes it public for a demo
 and prints a warning; a real clinic deployment needs app-level
-auth first either way (day 5 states this in the failure modes).
+auth first either way (see Failure modes).
 
 ## 5-day plan
 
@@ -181,13 +191,119 @@ auth first either way (day 5 states this in the failure modes).
 - **Day 2 — offer flow:** done, see the dated section below.
 - **Day 3 — expiry and fairness:** done, see the dated section
   below.
-- **Day 4 (this commit) — Dockerfile + deploy.sh + IAM:** done,
-  see the dated section below.
-- **Day 5 — cost notes + finish:** cost at clinic volume (Cloud
-  Run requests/CPU-seconds at scale-to-zero + Firestore
-  reads/writes, with the free-tier arithmetic and a tested
-  estimator), failure modes (concurrent joins, clock/timezone on
-  preferred dates, unauthenticated writes), case finished.
+- **Day 4 — Dockerfile + deploy.sh + IAM:** done, see the dated
+  section below.
+- **Day 5 — cost notes + finish:** done, see Cost, Failure modes
+  and the dated section below. Case finished, 5/5.
+
+## Cost (day 5)
+
+`cost_estimate.py` prices the case at clinic volume. The volumes
+are exact arithmetic from the request paths in `main.py`; every
+rate and free allowance is a clearly-labelled assumption to
+verify against current pricing for `australia-southeast1` before
+quoting a number — nothing is deployed, so there is no bill and
+no measured request duration behind any figure here.
+
+The meter that moves is Firestore reads, and it is driven by
+collection size, not request count. `list_all` streams the whole
+collection and filters in Python, and most routes stream it more
+than once: a join is `2N + 1` reads (sweep, `get`, position), a
+listing `2N`, a cancel `N + 1`, an offer `3N + 2` — the most
+expensive request in the API — where `N` is every document in the
+collection, history included. Nothing deletes booked, cancelled,
+declined or expired entries, so `N` only grows.
+
+At the estimator's clinic defaults (20 joins, 20 listings, 2
+cancels, 5 offers and 5 accept/declines a day, 200 documents in
+the collection, 30 days, an assumed 0.2 s per request at the
+deployed 1 CPU / 256Mi):
+
+```
+Cloud Run requests              : 1,560
+vCPU-seconds (upper bound)      : 312
+memory-time (GiB-seconds)       : 78
+Firestore reads                 : 628,260  (20,942/day)
+Firestore writes                : 1,110  (37/day)
+assumed cost after free tier    : $0.0000/month
+```
+
+That $0 rests on the stated free-tier assumptions (2M Cloud Run
+requests, 180k vCPU-seconds and 360k GiB-seconds a month; 50k
+Firestore reads and 20k writes a day) and on scale-to-zero:
+`--min-instances=0` means idle time between clinic requests is
+not billed at all, and compute is modelled as an upper bound
+with no concurrency sharing. Egress, image storage and build
+minutes are excluded; at this size they are rounding, not
+literally zero on a real bill.
+
+The catch is the retained history. At the same traffic, reads
+reach the assumed 50,000/day free allowance once the collection
+holds roughly 480 documents, and at 5,000 documents the estimate
+is 522,542 reads/day and about $4.25/month under the assumed
+rates — for a waitlist that never got busier. The fixes, in
+order of effort: delete or archive terminal entries after a
+retention window, then push the service+date+status filter into
+a Firestore query with a composite index so a request reads its
+queue instead of the whole collection. Either one makes reads
+follow queue size, which is the volume the clinic actually
+controls.
+
+## Failure modes (day 5)
+
+- **Concurrent joins and offers.** Joins are safe by
+  construction: the deterministic document id means two
+  simultaneous joins by the same person write the same document,
+  and different people write different documents, with position
+  derived on read so there is no counter to corrupt. Offers are
+  not: the one-active-offer check is read-then-write with no
+  transaction, so two receptionists offering at the same moment
+  (or one double-submitting) can both see no active offer and
+  both write one, leaving two patients believing the slot is
+  theirs. The same race lets an accept land against an entry a
+  concurrent sweep is expiring. A real deployment needs a
+  Firestore transaction around offer/accept, or a single
+  offer-document per service+date claimed with a create-if-absent
+  write. There is also no sequence number: queue order is
+  `joined_at` alone, so same-instant joins have no explicit
+  tie-break to explain to the patient who asks.
+- **Clock and timezone on preferred dates.** "Today" is the
+  server's UTC date (`datetime.now(timezone.utc)`), but the
+  clinic is in Sydney, 10–11 hours ahead. For the first part of
+  every Sydney morning, UTC is still yesterday: a preferred date
+  that has already passed in Sydney can still validate as
+  joinable, and a stale entry is not swept until UTC catches up.
+  Offer expiry does not have this problem — it is an absolute
+  instant, compared like-for-like. The fix is one configured
+  clinic timezone (`Australia/Sydney`) used wherever a calendar
+  date is judged, keeping instants in UTC.
+- **Unauthenticated writes.** There is no app-level
+  authentication. The private-by-default deploy
+  (`--no-allow-unauthenticated` plus `roles/run.invoker`) decides
+  who can reach the API, but anyone who can reach it can join,
+  cancel, offer or accept on any patient's behalf, and the queue
+  listing returns names and emails. Entry ids do not help: they
+  are a deterministic hash of email+service+date, so anyone who
+  knows a patient's email and preferred date can reconstruct the
+  id to cancel them. `ALLOW_UNAUTHENTICATED=1` widens all of
+  this to the open internet and is a demo setting only. Before
+  real use: authenticated reception access for list/offer,
+  a signed per-entry token for patient cancel/accept, and rate
+  limiting on join so one script cannot fill a queue.
+- **Lazy expiry lag.** Expiry only happens when a request touches
+  the store, so between requests a lapsed offer still reads
+  `offered` in Firestore and the next patient is only freed by
+  the next request. That is the deliberate trade for
+  scale-to-zero — no background sweeper, no idle cost — but
+  reception should know the stored status can lag reality, and
+  no patient is notified either way; the call is still manual.
+- **Full-collection scans.** Every request streams the entire
+  collection (see Cost), so latency and read cost grow with
+  retained history, and a Firestore outage or a very large
+  collection fails every route at once — there is no cached or
+  partial answer. `--max-instances=5` and concurrency 10 bound
+  the blast radius and the bill, at the price of queueing under
+  a burst the clinic will never send.
 
 ## 2026-12-16 — Day 1: scaffold
 
@@ -336,3 +452,41 @@ offer or accept once they can; a real clinic deployment needs
 auth before use. No notification is sent; reception still makes
 the call. Day 5 closes the case with cost notes at clinic volume
 and the failure modes.
+
+## 2026-12-20 — Day 5: cost model, failure modes and close-out
+
+Commit 5 of 5, case finished. `cost_estimate.py` follows the
+pattern of the earlier cases: the volume arithmetic is exact
+from the architecture, the prices are labelled assumptions to
+verify, and the tests pin both. Pricing this case honestly
+turned up the one number that matters — Firestore reads follow
+collection size, not traffic, because every request streams the
+whole collection (an offer streams it three times) and terminal
+entries are never deleted. At clinic defaults that is 20,942
+reads a day and $0 a month under the stated free-tier
+assumptions, with Cloud Run scale-to-zero making idle time free;
+left to accumulate 5,000 documents of history, the same traffic
+costs about $4.25 a month. The estimator makes that a runnable
+check (`--avg-collection-docs 5000`) instead of a warning in
+prose, and the Cost section names the fixes: retention for
+terminal entries, then a filtered query with a composite index.
+
+The failure modes are stated as plainly as the cost: concurrent
+offers can both win because the one-active-offer check is
+read-then-write without a transaction, preferred dates are
+judged on the UTC calendar rather than Sydney's, and there is
+still no app-level authentication — the private-by-default
+deploy controls who can reach the API, not what they can do
+once they can, and the deterministic entry id is reconstructable
+from a patient's email and date. None of these block the case
+as a worked example; all of them block a real clinic deployment,
+and each has its fix named next to it.
+
+Honest limits: still nothing deployed — `deploy.sh` has not been
+run against a real project, no image has been built, no Cloud
+Run service or Firestore collection exists, and every cost
+figure is arithmetic over assumed rates, not a measured bill.
+No notification is sent; reception still makes the call. The
+case is finished as designed: join, list, cancel, head-only
+offer with lazy expiry, deploy wiring with least-privilege IAM,
+and now the cost model and failure modes to judge it by.

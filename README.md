@@ -39,7 +39,7 @@ does for a real user and what it honestly costs.
   moves; $0 at clinic volume under the stated free-tier
   assumptions) plus failure modes. The deploy script has not
   been run against a real project yet.
-- `04 - CloudRun-WaitlistApi` — **in progress, 4/5.**
+- `04 - CloudRun-WaitlistApi` — **finished, 5/5.**
   Waitlist for the physio clinic's fully-booked days, on Cloud
   Run + Firestore: a patient joins the queue for a service on a
   preferred date and is told their position, reception lists the
@@ -51,10 +51,15 @@ does for a real user and what it honestly costs.
   deploy wiring: slim Dockerfile, `deploy.sh` (Sydney,
   `--min-instances=0` scale-to-zero, private by default,
   least-privilege `roles/datastore.user` runtime account,
-  `--dry-run`) and fail-fast env config validation, 73 tests.
+  `--dry-run`) and fail-fast env config validation. Day 5 closes
+  with a tested cost estimator and failure modes, 84 tests:
+  Firestore reads follow collection size, not traffic (every
+  request streams the whole collection; an offer streams it
+  three times), so $0 at clinic volume under the stated
+  free-tier assumptions, but retained history left to grow to
+  5,000 documents costs about $4.25/month at the same traffic.
   Nothing is deployed yet; the deploy script has not been run
-  against a real project. Day 5 closes with cost notes and
-  failure modes.
+  against a real project.
 
 ## How the cases are built
 
