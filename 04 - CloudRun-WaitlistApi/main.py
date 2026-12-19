@@ -1,7 +1,10 @@
-"""Clinic waitlist API — Cloud Run entry point (day 3: expiry/fairness).
+"""Clinic waitlist API — Cloud Run entry point (day 4: deploy wiring).
 
-Cloud Run runs a container that listens on $PORT; day 4 adds the
-Dockerfile and deploy.sh. The transport stays thin and stdlib-only:
+Cloud Run runs the Dockerfile container, which listens on $PORT
+and scales to zero between requests (deploy.sh). Environment
+config is validated at startup by config.load_config, so a bad
+PORT or WAITLIST_USE_LOCAL stops the container with a named error
+instead of serving wrongly. The transport stays thin and stdlib-only:
 ``handle_request`` is the whole API surface (method, path, query,
 JSON body in; status, JSON-able dict out), so tests exercise it
 with no server, no credentials and no network. Running this file
@@ -10,7 +13,10 @@ directly serves it with ``http.server`` for local poking.
 Storage is a seam: ``InMemoryStore`` for tests/local runs,
 ``FirestoreStore`` for the real collection (client imported lazily,
 so importing this module never needs GCP libraries or credentials).
-Set ``WAITLIST_USE_LOCAL=1`` to force the in-memory store.
+Set ``WAITLIST_USE_LOCAL=1`` to force the in-memory store;
+``WAITLIST_COLLECTION`` and ``GCP_PROJECT`` configure Firestore
+(see config.py). deploy.sh never sets WAITLIST_USE_LOCAL, so a
+deployed service cannot quietly run on the in-memory store.
 
 Day 3 sweeps expiry lazily at the start of each waitlist request:
 entries whose preferred date has passed and offers whose window
@@ -23,10 +29,11 @@ active offer per service+date is enforced on the offer route.
 from __future__ import annotations
 
 import json
-import os
+import threading
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
+from config import Config, ConfigError, load_config
 from waitlist import (
     EXPIRED_OFFER_LAPSED,
     EXPIRED_PREFERRED_DATE_PASSED,
@@ -49,20 +56,28 @@ from waitlist import (
 
 
 class InMemoryStore:
-    """Dict-backed store; one per process, like Firestore locally."""
+    """Dict-backed store; one per process, like Firestore locally.
+
+    Guarded by a lock because serve() uses ThreadingHTTPServer:
+    concurrent local requests must not interleave a get/put pair.
+    """
 
     def __init__(self) -> None:
         self._entries: dict[str, dict] = {}
+        self._lock = threading.Lock()
 
     def get(self, entry_id: str) -> dict | None:
-        entry = self._entries.get(entry_id)
-        return dict(entry) if entry else None
+        with self._lock:
+            entry = self._entries.get(entry_id)
+            return dict(entry) if entry else None
 
     def put(self, entry: dict) -> None:
-        self._entries[entry["id"]] = dict(entry)
+        with self._lock:
+            self._entries[entry["id"]] = dict(entry)
 
     def list_all(self) -> list[dict]:
-        return [dict(e) for e in self._entries.values()]
+        with self._lock:
+            return [dict(e) for e in self._entries.values()]
 
 
 class FirestoreStore:
@@ -77,11 +92,19 @@ class FirestoreStore:
     a ``put`` only for entries that actually expire.
     """
 
-    def __init__(self, client=None, collection: str = "waitlist") -> None:
+    def __init__(
+        self,
+        client=None,
+        collection: str = "waitlist",
+        project: str | None = None,
+    ) -> None:
         if client is None:  # lazy: tests inject a stub instead
             from google.cloud import firestore
 
-            client = firestore.Client()
+            # project=None lets the client discover it (on Cloud
+            # Run, the service's own project); deploy.sh sets
+            # GCP_PROJECT explicitly so the target is never a guess.
+            client = firestore.Client(project=project)
         self._collection = client.collection(collection)
 
     def get(self, entry_id: str) -> dict | None:
@@ -249,20 +272,32 @@ def handle_request(
 _default_store = None
 
 
-def default_store():
+def default_store(config: Config | None = None):
+    """The process-wide store, built from validated config.
+
+    Tests pass their own store to handle_request and never touch
+    this; serve() passes the config it validated at startup.
+    """
     global _default_store
     if _default_store is None:
-        if os.environ.get("WAITLIST_USE_LOCAL") == "1":
+        cfg = config or load_config()
+        if cfg.use_local:
             _default_store = InMemoryStore()
         else:
-            _default_store = FirestoreStore()
+            _default_store = FirestoreStore(
+                collection=cfg.collection, project=cfg.project
+            )
     return _default_store
 
 
 def serve(port: int | None = None) -> None:  # pragma: no cover - manual run
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    store = default_store()
+    # Validate env config first: a bad PORT / WAITLIST_USE_LOCAL /
+    # WAITLIST_COLLECTION / GCP_PROJECT fails here, naming the
+    # variable, before anything listens.
+    config = load_config()
+    store = default_store(config)
 
     class Handler(BaseHTTPRequestHandler):
         def _reply(self, method: str) -> None:
@@ -285,8 +320,14 @@ def serve(port: int | None = None) -> None:  # pragma: no cover - manual run
         def do_DELETE(self): self._reply("DELETE")
         def log_message(self, *args): pass
 
-    HTTPServer(("0.0.0.0", port or int(os.environ.get("PORT", "8080"))), Handler).serve_forever()
+    # Threading: Cloud Run may send concurrent requests to one
+    # instance (deploy.sh sets --concurrency), and a single-threaded
+    # HTTPServer would serialise them behind one Firestore stream.
+    ThreadingHTTPServer(("0.0.0.0", port or config.port), Handler).serve_forever()
 
 
 if __name__ == "__main__":  # pragma: no cover
-    serve()
+    try:
+        serve()
+    except ConfigError as exc:
+        raise SystemExit(f"config error: {exc}") from None
