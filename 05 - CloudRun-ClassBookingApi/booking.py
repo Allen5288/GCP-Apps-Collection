@@ -136,3 +136,44 @@ def sorted_classes(classes: list[dict], *, on_date: str | None = None) -> list[d
     if on_date:
         result = [c for c in result if c.get("starts_at", "")[:10] == on_date]
     return result
+
+
+# --- Waitlist (day 2) -------------------------------------------------
+# A waitlist entry is one person queueing for one full class.
+# Position is derived from join order on every read, never stored,
+# for the same reason spots_left is derived: leaving or being
+# promoted needs no renumbering write, so positions cannot drift.
+
+def waitlist_id(class_id_value: str, email: str) -> str:
+    """One waitlist document per person per class (duplicate guard)."""
+    key = f"waitlist|{class_id_value}|{email}"
+    return "wl-" + hashlib.sha256(key.encode()).hexdigest()[:20]
+
+
+def build_waitlist_entry(class_doc: dict, cleaned: dict, *, now: datetime) -> dict:
+    return {
+        "id": waitlist_id(class_doc["id"], cleaned["email"]),
+        "class_id": class_doc["id"],
+        **cleaned,
+        "status": "waiting",
+        "joined_at": now.astimezone(timezone.utc).isoformat(),
+    }
+
+
+def active_waitlist(entries: list[dict], class_id_value: str) -> list[dict]:
+    """Waiting entries for a class, head of the queue first."""
+    waiting = [e for e in entries
+               if e.get("class_id") == class_id_value and e.get("status") == "waiting"]
+    return sorted(waiting, key=lambda e: (e.get("joined_at", ""), e.get("id", "")))
+
+
+def with_positions(entries: list[dict]) -> list[dict]:
+    """Attach 1-based positions to an already-ordered queue."""
+    return [{**entry, "position": index + 1} for index, entry in enumerate(entries)]
+
+
+def waitlist_position(entries: list[dict], class_id_value: str, entry_id: str) -> int | None:
+    for entry in with_positions(active_waitlist(entries, class_id_value)):
+        if entry["id"] == entry_id:
+            return entry["position"]
+    return None
