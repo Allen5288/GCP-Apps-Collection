@@ -1,4 +1,4 @@
-"""Studio class booking API — Cloud Run entry point (day 2).
+"""Studio class booking API — Cloud Run entry point (day 3).
 
 Cloud Run will run this as a container listening on $PORT and
 scaling to zero between requests (deploy wiring is day 4). The
@@ -21,13 +21,21 @@ offer with an expiry window: when a cancellation frees a spot,
 the head of the queue is booked into it in the same request.
 That suits a single studio where the member asked to be next in
 line; the trade-off is they may not notice straight away, so an
-offer window can still replace this if no-shows show up. Day 3
-makes the capacity check transactional — until then the
-read-then-write race noted below still applies to promotion too.
+offer window can still replace this if no-shows show up.
+
+Day 3 closes the read-then-write race from days 1-2: every
+mutating request runs inside ``store.transact(...)``, so the
+capacity check, the booking write, waitlist promotion and the
+class document's ``booking_version`` bump commit together or
+not at all. Two members racing for the last spot can no longer
+both pass the check — locally a lock serialises them, in
+Firestore the version bump makes the losing transaction retry
+and re-decide against fresh data (usually a clean 409).
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import threading
@@ -41,6 +49,7 @@ from booking import (
     build_booking,
     build_class,
     build_waitlist_entry,
+    bump_booking_version,
     parse_starts_at,
     sorted_classes,
     spots_left,
@@ -57,13 +66,28 @@ COLLECTIONS = ("classes", "bookings", "waitlist")
 class InMemoryStore:
     """Dict-backed store; one per process, like Firestore locally.
 
-    Guarded by a lock because serve() uses ThreadingHTTPServer:
-    concurrent local requests must not interleave a get/put pair.
+    Guarded by a re-entrant lock because serve() uses
+    ThreadingHTTPServer. ``transact`` holds the lock for the
+    whole read-check-write sequence — that is what makes the
+    capacity check atomic locally, the same guarantee a
+    Firestore transaction gives in production — and rolls the
+    dicts back if the work raises, so a half-applied booking
+    plus promotion can never be left behind.
     """
 
     def __init__(self) -> None:
         self._docs: dict[str, dict[str, dict]] = {name: {} for name in COLLECTIONS}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+
+    def transact(self, work):
+        """Run ``work(store)`` atomically; return its result."""
+        with self._lock:
+            snapshot = copy.deepcopy(self._docs)
+            try:
+                return work(self)
+            except BaseException:
+                self._docs = snapshot
+                raise
 
     def get(self, collection: str, doc_id: str) -> dict | None:
         with self._lock:
@@ -79,22 +103,93 @@ class InMemoryStore:
             return [dict(d) for d in self._docs[collection].values()]
 
 
+class _FirestoreTx:
+    """Transactional view of the three collections.
+
+    Reads go through the Firestore transaction and are cached,
+    so repeated reads in one request see one snapshot. Writes
+    are buffered and only flushed to the transaction after the
+    handler has decided: Firestore requires all reads before
+    all writes, and buffering keeps that true even though the
+    handler logic interleaves reads and writes (promotion
+    writes, then the capacity check reads again — the overlay
+    below answers that read from the buffer, not the network).
+    If the handler raises, nothing is flushed and the
+    transaction commits empty.
+    """
+
+    def __init__(self, store: "FirestoreStore", transaction) -> None:
+        self._store = store
+        self._transaction = transaction
+        self._cache: dict[str, dict[str, dict]] = {name: {} for name in COLLECTIONS}
+        self._listed: set[str] = set()
+        self._writes: dict[tuple[str, str], dict] = {}
+
+    def get(self, collection: str, doc_id: str) -> dict | None:
+        buffered = self._writes.get((collection, doc_id))
+        if buffered is not None:
+            return dict(buffered)
+        if doc_id in self._cache[collection]:
+            doc = self._cache[collection][doc_id]
+            return dict(doc) if doc else None
+        ref = self._store._collections[collection].document(doc_id)
+        snapshot = next(iter(self._transaction.get(ref)), None)
+        doc = snapshot.to_dict() if snapshot is not None and snapshot.exists else None
+        self._cache[collection][doc_id] = doc
+        return dict(doc) if doc else None
+
+    def put(self, collection: str, doc: dict) -> None:
+        self._writes[(collection, doc["id"])] = dict(doc)
+
+    def list_all(self, collection: str) -> list[dict]:
+        if collection not in self._listed:
+            ref = self._store._collections[collection]
+            for snapshot in self._transaction.get(ref):
+                if snapshot.exists:
+                    doc = snapshot.to_dict()
+                    self._cache[collection][doc["id"]] = doc
+            self._listed.add(collection)
+        merged = {doc_id: doc for doc_id, doc in self._cache[collection].items() if doc}
+        for (name, doc_id), doc in self._writes.items():
+            if name == collection:
+                merged[doc_id] = doc
+        return [dict(d) for d in merged.values()]
+
+    def flush(self) -> None:
+        for (collection, doc_id), doc in self._writes.items():
+            ref = self._store._collections[collection].document(doc_id)
+            self._transaction.set(ref, doc)
+
+
 class FirestoreStore:
     """Firestore ``classes`` + ``bookings`` + ``waitlist``, one doc each.
 
     ``list_all`` streams a collection and filters in Python: at
     single-studio volume that avoids composite indexes. If the
     studio ever holds thousands of sessions, push the date filter
-    into the query. Note the capacity check in handle_request is
-    read-then-write; two simultaneous bookings for the last spot
-    can both pass it. Day 3 makes that check transactional.
+    into the query.
+
+    Day 3: mutating requests run in a real Firestore
+    transaction (``transact``). Every booking/waitlist change
+    also bumps the class document's ``booking_version`` inside
+    the same transaction. That bump is the contention anchor:
+    a query read alone would not notice a brand-new booking
+    document created by a rival transaction, but both rivals
+    read and write the class document, so Firestore aborts and
+    retries one of them and it re-decides on fresh data. The
+    price is that bookings for one popular class serialise on
+    that document — the right trade at studio volume, and the
+    reason spots_left stays derived rather than a counter.
     """
 
-    def __init__(self, client=None, project: str | None = None) -> None:
+    def __init__(self, client=None, project: str | None = None, transactional=None) -> None:
         if client is None:  # lazy: tests inject a stub instead
             from google.cloud import firestore
 
             client = firestore.Client(project=project)
+            transactional = transactional or firestore.transactional
+        self._client = client
+        self._transactional = transactional
         self._collections = {name: client.collection(name) for name in COLLECTIONS}
 
     def get(self, collection: str, doc_id: str) -> dict | None:
@@ -106,6 +201,41 @@ class FirestoreStore:
 
     def list_all(self, collection: str) -> list[dict]:
         return [doc.to_dict() for doc in self._collections[collection].stream()]
+
+    def transact(self, work):
+        """Run ``work(tx)`` in a Firestore transaction.
+
+        ``work`` may run more than once if a concurrent edit
+        forces a retry, so it must only read/write through the
+        tx view and return a value — no outside side effects.
+        The handler functions in this module satisfy that.
+        """
+        transactional = self._transactional
+        if transactional is None:  # injected client, real decorator
+            from google.cloud import firestore
+
+            transactional = firestore.transactional
+
+        @transactional
+        def run(transaction):
+            tx = _FirestoreTx(self, transaction)
+            result = work(tx)
+            tx.flush()
+            return result
+
+        return run(self._client.transaction())
+
+
+def _touch_class(tx, class_doc) -> None:
+    """Bump booking_version: the transaction contention anchor.
+
+    Call once per mutating request that changed bookings or the
+    waitlist for this class. A request that changed nothing
+    (duplicate booking, full-class 409 with no promotion) does
+    not touch, so read-only outcomes add no contention.
+    """
+    if class_doc is not None:
+        tx.put("classes", bump_booking_version(class_doc))
 
 
 def _promote_waitlist(store, doc, *, now):
@@ -162,11 +292,15 @@ def handle_request(method, raw_path, body, store, *, now=None):
         except ValidationError as exc:
             return 400, {"error": str(exc)}
         doc = build_class(cleaned, now=now)
-        existing = store.get("classes", doc["id"])
-        if existing:  # idempotent re-create of the same session
-            return 200, _availability(store, existing)
-        store.put("classes", doc)
-        return 201, _availability(store, doc)
+
+        def create(tx):
+            existing = tx.get("classes", doc["id"])
+            if existing:  # idempotent re-create of the same session
+                return 200, _availability(tx, existing)
+            tx.put("classes", doc)
+            return 201, _availability(tx, doc)
+
+        return store.transact(create)
 
     if method == "GET" and path == "/classes":
         on_date = query.get("date")
@@ -201,96 +335,129 @@ def handle_request(method, raw_path, body, store, *, now=None):
         class_id_value = path.removeprefix("/classes/").removesuffix("/bookings")
         if not class_id_value or "/" in class_id_value:
             return 404, {"error": "not found"}
-        doc = store.get("classes", class_id_value)
-        if doc is None:
-            return 404, {"error": "class not found"}
         try:
             cleaned = validate_booking(body)
         except ValidationError as exc:
             return 400, {"error": str(exc)}
-        if parse_starts_at(doc["starts_at"]) <= now:
-            return 409, {"error": "class has already started"}
-        booking = build_booking(doc, cleaned, now=now)
-        existing = store.get("bookings", booking["id"])
-        if existing and existing.get("status") == "booked":
-            # Duplicate guard: same person, same class, same booking;
-            # a retried request never takes a second spot.
-            return 200, existing
-        # Any free spot belongs to the queue first (e.g. left by a
-        # cancellation before this code path existed); only then
-        # may a direct booking take what remains.
-        _promote_waitlist(store, doc, now=now)
-        existing = store.get("bookings", booking["id"])
-        if existing and existing.get("status") == "booked":
-            return 200, existing  # just promoted from the waitlist
-        bookings = store.list_all("bookings")
-        if spots_left(doc, bookings) <= 0:
-            return 409, {"error": "class is full", "spots_left": 0,
-                         "waitlist_available": True}
-        # A cancelled booking with the same id rebooks fresh.
-        store.put("bookings", booking)
-        return 201, booking
+
+        def book(tx):
+            # Whole check-and-book in one transaction: the class
+            # read, capacity check, promotion and booking write
+            # commit together, so the last spot is sold once.
+            doc = tx.get("classes", class_id_value)
+            if doc is None:
+                return 404, {"error": "class not found"}
+            if parse_starts_at(doc["starts_at"]) <= now:
+                return 409, {"error": "class has already started"}
+            booking = build_booking(doc, cleaned, now=now)
+            existing = tx.get("bookings", booking["id"])
+            if existing and existing.get("status") == "booked":
+                # Duplicate guard: same person, same class, same
+                # booking; a retried request never takes a
+                # second spot, and changes nothing.
+                return 200, existing
+            # Any free spot belongs to the queue first (e.g. left
+            # by a cancellation before this code path existed);
+            # only then may a direct booking take what remains.
+            promoted = _promote_waitlist(tx, doc, now=now)
+            existing = tx.get("bookings", booking["id"])
+            if existing and existing.get("status") == "booked":
+                _touch_class(tx, doc)
+                return 200, existing  # just promoted from the waitlist
+            if spots_left(doc, tx.list_all("bookings")) <= 0:
+                if promoted:  # promotion still commits with the 409
+                    _touch_class(tx, doc)
+                return 409, {"error": "class is full", "spots_left": 0,
+                             "waitlist_available": True}
+            # A cancelled booking with the same id rebooks fresh.
+            tx.put("bookings", booking)
+            _touch_class(tx, doc)
+            return 201, booking
+
+        return store.transact(book)
 
     if method == "POST" and path.startswith("/classes/") and path.endswith("/waitlist"):
         class_id_value = path.removeprefix("/classes/").removesuffix("/waitlist")
         if not class_id_value or "/" in class_id_value:
             return 404, {"error": "not found"}
-        doc = store.get("classes", class_id_value)
-        if doc is None:
-            return 404, {"error": "class not found"}
         try:
             cleaned = validate_booking(body)
         except ValidationError as exc:
             return 400, {"error": str(exc)}
-        if parse_starts_at(doc["starts_at"]) <= now:
-            return 409, {"error": "class has already started"}
-        entry = build_waitlist_entry(doc, cleaned, now=now)
-        booked = store.get("bookings", build_booking(doc, cleaned, now=now)["id"])
-        if booked and booked.get("status") == "booked":
-            return 409, {"error": "already booked for this class"}
-        existing = store.get("waitlist", entry["id"])
-        if existing and existing.get("status") == "waiting":
-            position = waitlist_position(store.list_all("waitlist"), doc["id"], entry["id"])
-            return 200, {**existing, "position": position}  # duplicate guard
-        _promote_waitlist(store, doc, now=now)
-        if spots_left(doc, store.list_all("bookings")) > 0 and not active_waitlist(
-                store.list_all("waitlist"), doc["id"]):
-            return 409, {"error": "spots are available, book directly",
-                         "spots_left": spots_left(doc, store.list_all("bookings"))}
-        # Rejoining after leaving/promotion starts fresh at the back.
-        store.put("waitlist", entry)
-        position = waitlist_position(store.list_all("waitlist"), doc["id"], entry["id"])
-        return 201, {**entry, "position": position}
+
+        def join(tx):
+            # Joining races with cancellation/promotion for the
+            # same class, so it takes the same transaction and
+            # the same booking_version anchor.
+            doc = tx.get("classes", class_id_value)
+            if doc is None:
+                return 404, {"error": "class not found"}
+            if parse_starts_at(doc["starts_at"]) <= now:
+                return 409, {"error": "class has already started"}
+            entry = build_waitlist_entry(doc, cleaned, now=now)
+            booked = tx.get("bookings", build_booking(doc, cleaned, now=now)["id"])
+            if booked and booked.get("status") == "booked":
+                return 409, {"error": "already booked for this class"}
+            existing = tx.get("waitlist", entry["id"])
+            if existing and existing.get("status") == "waiting":
+                position = waitlist_position(tx.list_all("waitlist"), doc["id"], entry["id"])
+                return 200, {**existing, "position": position}  # duplicate guard
+            promoted = _promote_waitlist(tx, doc, now=now)
+            if spots_left(doc, tx.list_all("bookings")) > 0 and not active_waitlist(
+                    tx.list_all("waitlist"), doc["id"]):
+                if promoted:  # promotion still commits with the 409
+                    _touch_class(tx, doc)
+                return 409, {"error": "spots are available, book directly",
+                             "spots_left": spots_left(doc, tx.list_all("bookings"))}
+            # Rejoining after leaving/promotion starts fresh at the back.
+            tx.put("waitlist", entry)
+            _touch_class(tx, doc)
+            position = waitlist_position(tx.list_all("waitlist"), doc["id"], entry["id"])
+            return 201, {**entry, "position": position}
+
+        return store.transact(join)
 
     if method == "DELETE" and path.startswith("/waitlist/"):
         entry_id = path.removeprefix("/waitlist/")
         if not entry_id or "/" in entry_id:
             return 404, {"error": "not found"}
-        existing = store.get("waitlist", entry_id)
-        if existing is None:
-            return 404, {"error": "waitlist entry not found"}
-        if existing.get("status") != "waiting":
-            return 200, existing  # already left/promoted; idempotent
-        left = {**existing, "status": "left",
-                "left_at": now.astimezone(timezone.utc).isoformat()}
-        store.put("waitlist", left)
-        return 200, left
+        def leave(tx):
+            existing = tx.get("waitlist", entry_id)
+            if existing is None:
+                return 404, {"error": "waitlist entry not found"}
+            if existing.get("status") != "waiting":
+                return 200, existing  # already left/promoted; idempotent
+            left = {**existing, "status": "left",
+                    "left_at": now.astimezone(timezone.utc).isoformat()}
+            tx.put("waitlist", left)
+            _touch_class(tx, tx.get("classes", existing["class_id"]))
+            return 200, left
+
+        return store.transact(leave)
 
     if method == "DELETE" and path.startswith("/bookings/"):
         booking_id_value = path.removeprefix("/bookings/")
         if not booking_id_value or "/" in booking_id_value:
             return 404, {"error": "not found"}
-        existing = store.get("bookings", booking_id_value)
-        if existing is None:
-            return 404, {"error": "booking not found"}
-        if existing.get("status") != "booked":
-            return 200, existing  # already cancelled; idempotent
-        cancelled = {**existing, "status": "cancelled",
-                     "cancelled_at": now.astimezone(timezone.utc).isoformat()}
-        store.put("bookings", cancelled)
-        doc = store.get("classes", existing["class_id"])
-        promoted = _promote_waitlist(store, doc, now=now) if doc else []
-        return 200, {**cancelled, "promoted": promoted}
+        def cancel(tx):
+            # Cancel + promote is one transaction: the freed spot
+            # and the head-of-queue booking land together, so no
+            # direct booking can slip into the gap and the spot
+            # is never both free and promised.
+            existing = tx.get("bookings", booking_id_value)
+            if existing is None:
+                return 404, {"error": "booking not found"}
+            if existing.get("status") != "booked":
+                return 200, existing  # already cancelled; idempotent
+            cancelled = {**existing, "status": "cancelled",
+                         "cancelled_at": now.astimezone(timezone.utc).isoformat()}
+            tx.put("bookings", cancelled)
+            doc = tx.get("classes", existing["class_id"])
+            promoted = _promote_waitlist(tx, doc, now=now) if doc else []
+            _touch_class(tx, doc)
+            return 200, {**cancelled, "promoted": promoted}
+
+        return store.transact(cancel)
 
     return 404, {"error": "not found"}
 

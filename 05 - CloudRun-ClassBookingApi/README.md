@@ -6,16 +6,18 @@ or reformers; a member books a spot, a full class turns people
 away cleanly, and cancelling frees the spot for someone else.
 Since day 2 a full class has a waitlist: join the queue, see
 your position, and a cancellation books the head of the queue
-into the freed spot straight away.
+into the freed spot straight away. Since day 3 the capacity
+check is transactional, so two members racing for the last
+spot cannot both get it.
 
-## Status: day 2 of 5, in progress
+## Status: day 3 of 5, in progress
 
 Nothing is deployed. There is no Dockerfile or deploy script
 yet (day 4), no Cloud Run service, and no Firestore collection
 has been created. The code runs locally against an in-memory
 store and is tested that way.
 
-## Files (day 2)
+## Files (day 3)
 
 - `booking.py` — pure rules, no GCP imports: class/booking/
   waitlist validation, deterministic ids, spots-left and waitlist
@@ -28,9 +30,11 @@ store and is tested that way.
   collections. `CLASSBOOKING_USE_LOCAL=1` forces local;
   `GCP_PROJECT` configures Firestore.
 - `tests/test_booking.py`, `tests/test_main.py`,
-  `tests/test_waitlist.py` — 26 tests.
+  `tests/test_waitlist.py`, `tests/test_transactions.py` —
+  32 tests, including threaded last-spot races and a fake
+  Firestore client that simulates a transaction retry.
 
-## API (day 2)
+## API (day 3, unchanged from day 2)
 
 - `GET /health` — `{"status": "ok", "service": "class-booking-api"}`
 - `POST /classes` — `{title, instructor, starts_at, capacity,
@@ -84,11 +88,28 @@ store and is tested that way.
   asked to be next; the risk is they do not notice in time, so
   an offer expiry can replace this if no-shows show up. Nobody
   is promoted into a class that has already started.
-- **Known race, stated now:** the capacity check is
-  read-then-write, so two simultaneous bookings for the last
-  spot can both pass, and promotion has the same shape. Day 3
-  makes the check transactional in Firestore; until then this
-  is a single-studio-volume API, not a flash-sale system.
+- **Transactional capacity check (day 3).** Every mutating
+  request — book, cancel-and-promote, join/leave the waitlist,
+  create a class — runs inside `store.transact(...)`. Locally
+  that holds a lock for the whole read-check-write sequence
+  and rolls back on error; in Firestore it is a real
+  transaction whose writes are buffered until the handler has
+  decided, because Firestore requires all reads before all
+  writes. Each change also bumps an internal `booking_version`
+  on the class document inside the same transaction. That bump
+  is the contention anchor: a bookings query alone would not
+  notice a brand-new booking document from a rival
+  transaction, but both rivals read and write the class
+  document, so Firestore retries one and it re-decides on
+  fresh data — the loser of a last-spot race gets a clean 409
+  with `waitlist_available`, and a cancellation's promotion
+  cannot be queue-jumped by a simultaneous direct booking.
+  Requests that change nothing (duplicate booking, full-class
+  409) do not bump the version, so they add no contention.
+  The trade-off: bookings for one popular class serialise on
+  its document. That is the right price at studio volume; a
+  flash-sale system would shard the counter instead, and
+  spots-left would stop being purely derived.
 
 ## Run it locally
 
@@ -102,13 +123,15 @@ python3 -m pytest tests/ -q
 1. **Day 1:** domain + HTTP layer — create/list
    classes, book with capacity and duplicate guards, cancel
    freeing the spot, store seam with in-memory fake, tests.
-2. **Day 2 (this commit):** waitlist for full classes — join
+2. **Day 2:** waitlist for full classes — join
    when full, position derived from join order, leave any time,
    cancellation promotes the head directly.
-3. **Day 3:** transactional capacity check — the last-spot race
-   (booking and promotion alike) is closed with a Firestore
-   transaction; revisit an offer expiry window if direct
-   promotion causes no-shows.
+3. **Day 3 (this commit):** transactional capacity check —
+   the last-spot race (booking and promotion alike) is closed
+   with a Firestore transaction anchored on the class
+   document. The offer-expiry revisit stays parked: there is
+   no no-show data yet, and direct promotion is what the
+   transaction now makes safe.
 4. **Day 4:** deploy wiring — slim Dockerfile, `deploy.sh`
    (Sydney, scale-to-zero, private by default, least-privilege
    runtime account, `--dry-run`), fail-fast env validation.
@@ -131,3 +154,21 @@ duplicate and already-booked guards, leave/rejoin, and direct
 head-of-line promotion when a booking is cancelled, so the
 queue moves up and capacity is never exceeded. 9 new tests
 (26 total). Nothing deployed; no GCP resources exist yet.
+
+## 2026-12-23 — day 3
+
+Transactional capacity check: every mutating request runs in
+`store.transact(...)` — a lock plus rollback locally, a real
+Firestore transaction with buffered writes in production —
+and each booking/waitlist change bumps the class document's
+internal `booking_version` as the contention anchor, so the
+loser of a last-spot race retries and gets a clean 409
+instead of a second booking. Cancel-and-promote is atomic,
+so a simultaneous direct booking cannot queue-jump. 6 new
+tests (32 total): threaded races for the last spot and for
+cancel-vs-book, version-bump rules, rollback, and a fake
+Firestore client proving the retry re-decides on fresh data.
+Not verified against a real Firestore project or emulator —
+the Firestore transaction path is still code-only, as is the
+rest of the deploy story until day 4. Nothing deployed; no
+GCP resources exist yet.

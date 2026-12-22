@@ -61,7 +61,7 @@ does for a real user and what it honestly costs.
   Nothing is deployed yet; the deploy script has not been run
   against a real project.
 
-- `05 - CloudRun-ClassBookingApi` — **in progress, 2/5.**
+- `05 - CloudRun-ClassBookingApi` — **in progress, 3/5.**
   Class booking for a yoga/pilates studio on Cloud Run +
   Firestore: sessions with fixed capacity, members book a spot,
   a full class is a clean 409, cancelling frees the spot.
@@ -69,9 +69,14 @@ does for a real user and what it honestly costs.
   never a stored counter, and deterministic ids make retries
   safe. Day 2 adds the waitlist: join a full class, position
   derived from join order, leave any time, and a cancellation
-  promotes the head of the queue directly into the freed spot
-  (26 tests). Transactional capacity check, deploy wiring and
-  cost notes follow over days 3–5. Nothing is deployed yet.
+  promotes the head of the queue directly into the freed spot.
+  Day 3 makes the capacity check transactional: mutating
+  requests run in a Firestore transaction anchored on a
+  `booking_version` bump on the class document, so the last
+  spot is sold once and promotion cannot be queue-jumped
+  (32 tests, including threaded races and a fake-Firestore
+  retry). Deploy wiring and cost notes follow over days 4–5.
+  Nothing is deployed yet.
 
 ## How the cases are built
 

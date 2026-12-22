@@ -87,8 +87,25 @@ def build_class(cleaned: dict, *, now: datetime) -> dict:
     return {
         "id": class_id(cleaned),
         **cleaned,
+        # Internal contention anchor for day-3 transactions (see
+        # main.py): every booking/waitlist change bumps it, so two
+        # transactions racing for the last spot both write this
+        # document and Firestore retries the loser. Never exposed
+        # in API payloads (with_availability strips it).
+        "booking_version": 0,
         "created_at": now.astimezone(timezone.utc).isoformat(),
     }
+
+
+def bump_booking_version(class_doc: dict) -> dict:
+    """Copy of the class doc with booking_version incremented.
+
+    Classes created before day 3 have no field; they start at 0.
+    """
+    version = class_doc.get("booking_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        version = 0
+    return {**class_doc, "booking_version": version + 1}
 
 
 def validate_booking(payload: object) -> dict:
@@ -126,7 +143,8 @@ def spots_left(class_doc: dict, bookings: list[dict]) -> int:
 
 def with_availability(class_doc: dict, bookings: list[dict]) -> dict:
     booked = len(active_bookings(bookings, class_doc["id"]))
-    return {**class_doc, "booked_count": booked,
+    payload = {k: v for k, v in class_doc.items() if k != "booking_version"}
+    return {**payload, "booked_count": booked,
             "spots_left": max(0, class_doc["capacity"] - booked)}
 
 
