@@ -61,7 +61,7 @@ does for a real user and what it honestly costs.
   Nothing is deployed yet; the deploy script has not been run
   against a real project.
 
-- `05 - CloudRun-ClassBookingApi` — **in progress, 3/5.**
+- `05 - CloudRun-ClassBookingApi` — **in progress, 4/5.**
   Class booking for a yoga/pilates studio on Cloud Run +
   Firestore: sessions with fixed capacity, members book a spot,
   a full class is a clean 409, cancelling frees the spot.
@@ -75,8 +75,14 @@ does for a real user and what it honestly costs.
   `booking_version` bump on the class document, so the last
   spot is sold once and promotion cannot be queue-jumped
   (32 tests, including threaded races and a fake-Firestore
-  retry). Deploy wiring and cost notes follow over days 4–5.
-  Nothing is deployed yet.
+  retry). Day 4 adds the deploy wiring: slim Dockerfile,
+  fail-fast env config, and `deploy.sh` for Cloud Run in Sydney
+  (scale-to-zero, capped instances, private by default,
+  runtime account with `roles/datastore.user` only, prefixed
+  `classbooking_` collections so they cannot collide with the
+  earlier waitlist case). Cost notes follow on day 5. Nothing
+  is deployed yet; the deploy script has only run in
+  `--dry-run`.
 
 ## How the cases are built
 
