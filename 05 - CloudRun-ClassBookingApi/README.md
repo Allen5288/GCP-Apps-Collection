@@ -8,16 +8,20 @@ Since day 2 a full class has a waitlist: join the queue, see
 your position, and a cancellation books the head of the queue
 into the freed spot straight away. Since day 3 the capacity
 check is transactional, so two members racing for the last
-spot cannot both get it.
+spot cannot both get it. Day 4 adds the deploy wiring —
+Dockerfile, `deploy.sh`, fail-fast env config — without
+deploying anything.
 
-## Status: day 3 of 5, in progress
+## Status: day 4 of 5, in progress
 
-Nothing is deployed. There is no Dockerfile or deploy script
-yet (day 4), no Cloud Run service, and no Firestore collection
-has been created. The code runs locally against an in-memory
-store and is tested that way.
+Nothing is deployed. The Dockerfile and `deploy.sh` now exist
+(day 4) but have not been run against a real project: no image
+has been built, no Cloud Run service exists, and no Firestore
+collection has been created. The code runs locally against an
+in-memory store and is tested that way; `deploy.sh` is only
+ever exercised in `--dry-run` mode by the tests.
 
-## Files (day 3)
+## Files (day 4)
 
 - `booking.py` — pure rules, no GCP imports: class/booking/
   waitlist validation, deterministic ids, spots-left and waitlist
@@ -25,16 +29,29 @@ store and is tested that way.
 - `main.py` — stdlib-only HTTP layer. `handle_request(method,
   path, body, store)` is the whole API surface, so tests need no
   server or credentials. Storage is a seam over three collections
-  (`classes`, `bookings`, `waitlist`): `InMemoryStore` for tests/local,
-  `FirestoreStore` with a lazily imported client for the real
-  collections. `CLASSBOOKING_USE_LOCAL=1` forces local;
-  `GCP_PROJECT` configures Firestore.
-- `tests/test_booking.py`, `tests/test_main.py`,
-  `tests/test_waitlist.py`, `tests/test_transactions.py` —
-  32 tests, including threaded last-spot races and a fake
-  Firestore client that simulates a transaction retry.
+  (`classes`, `bookings`, `waitlist`, prefixed when deployed):
+  `InMemoryStore` for tests/local, `FirestoreStore` with a lazily
+  imported client for the real collections.
+- `config.py` — fail-fast env validation at startup (day 4):
+  `PORT`, `CLASSBOOKING_USE_LOCAL`, `CLASSBOOKING_COLLECTION_PREFIX`
+  and `GCP_PROJECT`. A typo stops the container naming the
+  variable instead of silently selecting the wrong store.
+- `Dockerfile` / `.dockerignore` / `requirements.txt` — slim
+  Python 3.12, non-root, runtime modules only (`config.py`,
+  `main.py`, `booking.py`), one pinned dependency
+  (`google-cloud-firestore==2.19.0`, same as the earlier cases).
+- `deploy.sh` — `gcloud run deploy --source .` in Sydney,
+  scale-to-zero, private by default, least-privilege runtime
+  account, `--dry-run` mode. See Deploy below. NOT RUN.
+- `tests/` — booking, API, waitlist and transaction tests from
+  days 1–3 (32) plus `test_config.py` and `test_deploy.py`
+  (day 4): env validation, dry-run deploy assertions
+  (scale-to-zero, private-by-default, IAM, prefix), Dockerfile
+  shape. The deploy tests assert bash-runnability (shebang,
+  strict mode, `bash -n`), not the executable bit, which web
+  uploads cannot preserve.
 
-## API (day 3, unchanged from day 2)
+## API (day 4, unchanged from day 2)
 
 - `GET /health` — `{"status": "ok", "service": "class-booking-api"}`
 - `POST /classes` — `{title, instructor, starts_at, capacity,
@@ -111,6 +128,63 @@ store and is tested that way.
   flash-sale system would shard the counter instead, and
   spots-left would stop being purely derived.
 
+## Deploy (day 4 wiring — NOT RUN)
+
+`deploy.sh` would deploy this folder as the Cloud Run service
+`class-booking-api` in Sydney (`australia-southeast1`):
+
+```bash
+PROJECT_ID=my-gcp-project bash deploy.sh --dry-run  # print, run nothing
+PROJECT_ID=my-gcp-project bash deploy.sh            # the real thing
+```
+
+Guardrails baked into the script, all asserted by
+`tests/test_deploy.py` against the dry-run output:
+
+- **Scale to zero, capped:** `--min-instances 0` (an idle studio
+  timetable costs nothing between requests), `--max-instances 5`,
+  256Mi / 1 CPU, concurrency 10, 30s timeout — the worst-case
+  bill is bounded even if traffic or a retry loop multiplies.
+- **Private by default:** `--no-allow-unauthenticated`. The API
+  has no app-level auth yet and the booking/waitlist listings
+  carry names and emails, so only identities granted
+  `roles/run.invoker` could call it at all.
+  `ALLOW_UNAUTHENTICATED=1` is an explicit, warned demo opt-in —
+  not for a real studio until app-level auth lands.
+- **Least-privilege runtime account:** `class-booking-api-runner`
+  is created if missing and granted exactly one role,
+  `roles/datastore.user` (Firestore document read/write;
+  Firestore has no per-collection IAM, so that is the narrowest
+  predefined role covering it). No owner/editor, no Pub/Sub, no
+  storage, no secrets.
+- **Prefixed collections:** env sets
+  `CLASSBOOKING_COLLECTION_PREFIX=classbooking_`, so the deployed
+  collections are `classbooking_classes`, `classbooking_bookings`
+  and `classbooking_waitlist`. The bare `waitlist` name already
+  belongs to another case in this collection; sharing one
+  project must not mix the two cases' documents.
+- **Never local in production:** `CLASSBOOKING_USE_LOCAL` is
+  deliberately never set by the script, and `config.py` rejects
+  any value it does not recognise at container startup, so a
+  deployed service cannot quietly run on the in-memory store and
+  lose every booking on scale-to-zero.
+- **Fail-fast inputs:** `PROJECT_ID` is required and shape-checked
+  (likewise region, service name, prefix, instance/concurrency
+  counts) before any command is printed or run. A non-dry run
+  also preflights that the Cloud Run, Cloud Build, Artifact
+  Registry and Firestore APIs are enabled, naming the missing
+  one instead of failing mid-deploy.
+
+The script does not enable APIs and does not create the
+Firestore database: enable those four APIs first and create
+Firestore in Native mode in the same region. The identity
+running the script needs `roles/run.admin`,
+`roles/cloudbuild.builds.editor`, `roles/iam.serviceAccountUser`
+on the runtime account and permission to grant
+`roles/datastore.user` — granted by an admin, not by the script.
+No real project id or secret is baked in; everything comes from
+the environment.
+
 ## Run it locally
 
 ```bash
@@ -126,15 +200,16 @@ python3 -m pytest tests/ -q
 2. **Day 2:** waitlist for full classes — join
    when full, position derived from join order, leave any time,
    cancellation promotes the head directly.
-3. **Day 3 (this commit):** transactional capacity check —
+3. **Day 3:** transactional capacity check —
    the last-spot race (booking and promotion alike) is closed
    with a Firestore transaction anchored on the class
    document. The offer-expiry revisit stays parked: there is
    no no-show data yet, and direct promotion is what the
    transaction now makes safe.
-4. **Day 4:** deploy wiring — slim Dockerfile, `deploy.sh`
-   (Sydney, scale-to-zero, private by default, least-privilege
-   runtime account, `--dry-run`), fail-fast env validation.
+4. **Day 4 (this commit):** deploy wiring — slim Dockerfile,
+   `deploy.sh` (Sydney, scale-to-zero, private by default,
+   least-privilege runtime account, `--dry-run`), fail-fast env
+   validation, prefixed Firestore collections. Nothing deployed.
 5. **Day 5:** cost notes with a tested estimator at studio
    volume, failure modes, case finished.
 
@@ -172,3 +247,22 @@ Not verified against a real Firestore project or emulator —
 the Firestore transaction path is still code-only, as is the
 rest of the deploy story until day 4. Nothing deployed; no
 GCP resources exist yet.
+
+## 2026-12-24 — day 4
+
+Deploy wiring lands, following the WaitlistApi day-4 pattern:
+slim non-root Dockerfile (runtime modules only, tests excluded),
+`config.py` fail-fast env validation wired into `serve()` /
+`default_store()`, and `deploy.sh` for Cloud Run in Sydney with
+`--min-instances 0`, a max-instances cap, private-by-default
+access and a runtime account holding only `roles/datastore.user`.
+One change from the peer pattern: the three Firestore collections
+get a `classbooking_` prefix when deployed, because the bare
+`waitlist` collection name already belongs to the earlier
+waitlist case — two cases sharing one project must not share
+documents. New config/deploy tests run `deploy.sh` in
+`--dry-run` only and assert bash-runnability rather than the
+executable bit. Honest limits: nothing deployed, no image built,
+no `gcloud` command run against a real project, and there is
+still no app-level authentication, so a real studio deployment
+needs auth first. Cost notes and failure modes are day 5.

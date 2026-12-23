@@ -1,7 +1,8 @@
-"""Studio class booking API — Cloud Run entry point (day 3).
+"""Studio class booking API — Cloud Run entry point (day 4).
 
-Cloud Run will run this as a container listening on $PORT and
-scaling to zero between requests (deploy wiring is day 4). The
+Cloud Run runs this as a container listening on $PORT and scaling
+to zero between requests (Dockerfile + deploy.sh, day 4; nothing
+has actually been deployed). The
 transport stays thin and stdlib-only: ``handle_request`` is the
 whole API surface (method, path, JSON body in; status, JSON-able
 dict out), so tests exercise it with no server, no credentials
@@ -12,8 +13,13 @@ Storage is a seam with three collections, ``classes``,
 ``bookings`` and ``waitlist``: ``InMemoryStore`` for tests/local runs,
 ``FirestoreStore`` for the real collections (client imported
 lazily, so importing this module never needs GCP libraries or
-credentials). Set ``CLASSBOOKING_USE_LOCAL=1`` to force the
-in-memory store; ``GCP_PROJECT`` configures Firestore.
+credentials). Environment config is validated at startup by
+config.load_config, so a bad PORT / CLASSBOOKING_USE_LOCAL /
+collection prefix stops the container naming the variable instead
+of silently selecting the wrong store (see config.py). deploy.sh
+never sets CLASSBOOKING_USE_LOCAL, so a deployed service always
+uses Firestore, with collections prefixed ``classbooking_`` so
+they cannot collide with other cases in the same project.
 
 Day 2 adds the waitlist: join a full class, position derived
 from join order, leave at any time. Promotion is direct, not an
@@ -37,7 +43,6 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 import threading
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
@@ -59,6 +64,8 @@ from booking import (
     with_availability,
     with_positions,
 )
+
+from config import Config, ConfigError, load_config
 
 COLLECTIONS = ("classes", "bookings", "waitlist")
 
@@ -182,7 +189,8 @@ class FirestoreStore:
     reason spots_left stays derived rather than a counter.
     """
 
-    def __init__(self, client=None, project: str | None = None, transactional=None) -> None:
+    def __init__(self, client=None, project: str | None = None,
+                 transactional=None, collection_prefix: str = "") -> None:
         if client is None:  # lazy: tests inject a stub instead
             from google.cloud import firestore
 
@@ -190,7 +198,14 @@ class FirestoreStore:
             transactional = transactional or firestore.transactional
         self._client = client
         self._transactional = transactional
-        self._collections = {name: client.collection(name) for name in COLLECTIONS}
+        # Day 4: deploy.sh sets a prefix (classbooking_) so the
+        # generic names below cannot collide with other cases
+        # sharing one project — the waitlist case already owns a
+        # bare `waitlist` collection. Locally the prefix is empty.
+        self._collections = {
+            name: client.collection(f"{collection_prefix}{name}")
+            for name in COLLECTIONS
+        }
 
     def get(self, collection: str, doc_id: str) -> dict | None:
         snapshot = self._collections[collection].document(doc_id).get()
@@ -465,20 +480,30 @@ def handle_request(method, raw_path, body, store, *, now=None):
 _default_store = None
 
 
-def default_store():
+def default_store(config: Config | None = None):
+    """The process-wide store, built from validated config.
+
+    A bad env var raises ConfigError here, at startup, naming the
+    variable — never a silent fall-back to the wrong store.
+    """
     global _default_store
     if _default_store is None:
-        if os.environ.get("CLASSBOOKING_USE_LOCAL") == "1":
+        cfg = config or load_config()
+        if cfg.use_local:
             _default_store = InMemoryStore()
         else:
-            _default_store = FirestoreStore(project=os.environ.get("GCP_PROJECT"))
+            _default_store = FirestoreStore(
+                project=cfg.project,
+                collection_prefix=cfg.collection_prefix,
+            )
     return _default_store
 
 
 def serve(port: int | None = None) -> None:  # pragma: no cover - manual run
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    store = default_store()
+    config = load_config()  # fail fast, before listening
+    store = default_store(config)
 
     class Handler(BaseHTTPRequestHandler):
         def _reply(self, method: str) -> None:
@@ -500,9 +525,16 @@ def serve(port: int | None = None) -> None:  # pragma: no cover - manual run
         def do_POST(self): self._reply("POST")
         def do_DELETE(self): self._reply("DELETE")
 
-    port = port or int(os.environ.get("PORT", "8080"))
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    ThreadingHTTPServer(
+        ("0.0.0.0", port or config.port), Handler
+    ).serve_forever()
 
 
 if __name__ == "__main__":  # pragma: no cover
-    serve()
+    import sys
+
+    try:
+        serve()
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
