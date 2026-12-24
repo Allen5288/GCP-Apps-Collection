@@ -10,18 +10,26 @@ into the freed spot straight away. Since day 3 the capacity
 check is transactional, so two members racing for the last
 spot cannot both get it. Day 4 adds the deploy wiring —
 Dockerfile, `deploy.sh`, fail-fast env config — without
-deploying anything.
+deploying anything. Day 5 closes the case with a tested cost
+estimator and the failure modes, still without deploying.
 
-## Status: day 4 of 5, in progress
+## Status: finished, 5/5
 
-Nothing is deployed. The Dockerfile and `deploy.sh` now exist
+Nothing is deployed. The Dockerfile and `deploy.sh` exist
 (day 4) but have not been run against a real project: no image
 has been built, no Cloud Run service exists, and no Firestore
 collection has been created. The code runs locally against an
 in-memory store and is tested that way; `deploy.sh` is only
-ever exercised in `--dry-run` mode by the tests.
+ever exercised in `--dry-run` mode by the tests, and the cost
+figures below are modelled from the request paths, not read
+off a bill. The case is finished as a case: booking, waitlist,
+transactional capacity, deploy wiring, cost model and failure
+modes are all in, with 79 tests. Taking it to a real studio
+still needs app-level authentication first (see Deploy), and
+the listing read fan-out below wants fixing before real
+history accumulates.
 
-## Files (day 4)
+## Files (day 5)
 
 - `booking.py` — pure rules, no GCP imports: class/booking/
   waitlist validation, deterministic ids, spots-left and waitlist
@@ -43,15 +51,18 @@ ever exercised in `--dry-run` mode by the tests.
 - `deploy.sh` — `gcloud run deploy --source .` in Sydney,
   scale-to-zero, private by default, least-privilege runtime
   account, `--dry-run` mode. See Deploy below. NOT RUN.
+- `cost_estimate.py` — stdlib-only monthly cost estimator
+  (day 5): exact read/write volume per request path, multiplied
+  by caller-supplied rates. Not copied into the container image;
+  it is a planning tool, not runtime code.
 - `tests/` — booking, API, waitlist and transaction tests from
-  days 1–3 (32) plus `test_config.py` and `test_deploy.py`
-  (day 4): env validation, dry-run deploy assertions
-  (scale-to-zero, private-by-default, IAM, prefix), Dockerfile
-  shape. The deploy tests assert bash-runnability (shebang,
+  days 1–3 (32), `test_config.py` and `test_deploy.py`
+  (day 4), and `test_cost_estimate.py` (day 5): 79 in total.
+  The deploy tests assert bash-runnability (shebang,
   strict mode, `bash -n`), not the executable bit, which web
   uploads cannot preserve.
 
-## API (day 4, unchanged from day 2)
+## API (unchanged since day 2)
 
 - `GET /health` — `{"status": "ok", "service": "class-booking-api"}`
 - `POST /classes` — `{title, instructor, starts_at, capacity,
@@ -185,6 +196,137 @@ on the runtime account and permission to grant
 No real project id or secret is baked in; everything comes from
 the environment.
 
+## Cost notes (day 5 — modelled, nothing deployed)
+
+`cost_estimate.py` does the volume arithmetic from the actual
+request paths in `main.py` and the sizing in `deploy.sh`, then
+multiplies by rates the caller supplies. Every default rate and
+free allowance is an **assumption to verify** against current
+Google Cloud pricing for `australia-southeast1` before quoting
+a number (assumed December 2026, same figures as the earlier
+cases in this collection): Cloud Run $0.40 per million requests,
+$0.000024 per vCPU-second, $0.0000025 per GiB-second, with
+2M requests / 180k vCPU-seconds / 360k GiB-seconds a month free;
+Firestore $0.03 per 100k reads and $0.09 per 100k writes, with
+50k reads and 20k writes a day free. Nothing is deployed, so
+there is no bill and no measured request duration — compute is
+an upper bound at an assumed 0.2s per request with no
+concurrency sharing, and egress, Artifact Registry storage and
+Cloud Build minutes are excluded (rounding at this size, not
+literally zero).
+
+The volume model is where the surprise is. `list_all` streams a
+whole collection and filters in Python, and nothing ever
+deletes a past class, a cancelled booking or a promoted/left
+waitlist entry, so reads follow retained history, not traffic.
+With `C`/`B`/`W` documents in the three collections and `K`
+classes in one listing: a timetable listing costs
+`C + K(B + W)` reads (availability re-streams bookings and
+waitlist for every listed class, and the plain-GET path has no
+per-request cache), a booking `2 + B + W`, a waitlist join
+`3 + B + W`, a cancel `2 + B + W` plus 1 read and 2 extra
+writes per promotion. Writes are small and fixed: 2 per booking
+or join (the document plus the `booking_version` bump), 4 for
+a cancel-and-promote, 1 per class created.
+
+Three scenarios, all from `python cost_estimate.py`
+(`--scenario small|grown|large`):
+
+| Scenario | Requests/day | Reads/day | Writes/day | Assumed cost |
+| --- | ---: | ---: | ---: | ---: |
+| Small studio, month 1 (6 classes, ~40 bookings/day; avg 90/600/75 docs) | 136 | 299,158 | 110 | **$2.24/month** |
+| Same studio, month 6 (same traffic, retained history grown to 990/6,600/825 docs) | 136 | 3,289,408 | 110 | **$29.15/month** |
+| Five sites, month 1 (5x traffic and documents, 30 classes listed) | 680 | 31,776,290 | 550 | **$285.54/month** |
+
+What binds first is Firestore reads, and it is not close.
+Cloud Run scale-to-zero compute (816 vCPU-seconds a month for
+the small studio, against an assumed 180k free) and Firestore
+writes (110/day against an assumed 20k/day free) stay inside
+the free allowances in every scenario above, even the five-site
+one. Reads cross the assumed 50k/day free quota in the first
+month at small-studio volume, purely from the listing fan-out:
+one timetable view (4,140 reads at month-1 averages) costs as
+much as about six bookings. Worse, the bill grows while traffic
+stands still — month 6 costs ~13x month 1 because five more
+months of history sit in every stream — and an unfiltered
+`GET /classes` lists every class ever created, so `K` grows
+with `C` too.
+
+The fix, before any real deployment accumulates history, is to
+stop streaming whole collections: query bookings/waitlist by
+`class_id` (Firestore indexes that for free as a single-field
+query), list classes by date range instead of filtering in
+Python, cache the two streams once per listing request as a
+stopgap, and archive or delete past classes and their bookings
+on a schedule. With per-class queries a booking reads about a
+dozen documents instead of `B + W`, and the small studio goes
+back to $0 under these assumptions. Until then, the honest
+quote for a small studio is "a couple of dollars a month and
+rising with history", not "free".
+
+## Failure modes (day 5)
+
+- **Cold start.** `--min-instances 0` means the first request
+  after an idle spell pays container start plus the lazy
+  Firestore client import; how slow that is here is unmeasured
+  (nothing deployed), so no number is quoted. It is a latency
+  cost, not a correctness one: no state lives in the container,
+  and deterministic ids make a client retry of a booking, join
+  or class creation land on the same document. If a studio
+  timetable is checked every morning at 6am, `--min-instances 1`
+  trades a small always-on compute bill for removing that first
+  hit — a pricing decision, not a code change.
+- **Duplicate-booking race.** Already handled transactionally
+  (day 3): book, cancel-and-promote, join and leave all run in
+  one Firestore transaction anchored on the class document's
+  `booking_version` bump, so two members racing for the last
+  spot serialise, the loser retries on fresh data and gets a
+  clean 409 with `waitlist_available`, and a promotion cannot
+  be queue-jumped. The cost of that anchor is contention: every
+  mutation for one popular class writes the same document, so
+  a flash release of a sought-after class serialises and
+  retries (each retry re-reads, which the estimator excludes).
+  Right at studio volume; a flash-sale system would shard.
+- **Waitlist promotion failure.** Promotion is not a separate
+  step that can half-fail: cancel-and-promote commits or rolls
+  back as one transaction, so the spot is never both free and
+  promised, and a failed transaction leaves the original
+  booking intact for the client to retry. Two honest gaps
+  remain. First, if the transaction commits but the response
+  is lost, a retried cancel returns the already-cancelled
+  booking *without* the `promoted` list — the promotion still
+  happened, the caller just is not told twice. Second, nobody
+  notifies the promoted member: direct promotion books them in
+  silently, so the failure mode is a no-show, not a double
+  booking. A real studio needs a notification seam (and
+  possibly the offer-expiry revisit parked on day 3) before
+  relying on this.
+- **Deploy rollback.** Cloud Run keeps prior revisions, so
+  rolling back is shifting traffic to the previous revision
+  (`gcloud run services update-traffic class-booking-api
+  --to-revisions <previous>=100`); `deploy.sh` does not wrap
+  that, and it has never run, so this is the documented shape,
+  not a rehearsed drill. Two properties make rollback safe
+  here: the data model only ever added fields
+  (`booking_version` is additive, older code ignores it), and
+  a revision with a mistyped env var fails fast in `config.py`
+  at startup instead of serving against the wrong store. What
+  rollback does *not* undo is data written by the bad revision
+  — bookings taken while it served stay taken, which is why
+  the private-by-default guardrail and a `--dry-run` read
+  before every real deploy matter more than rollback speed.
+- **Firestore or network failure mid-request.** There is no
+  top-level error handler in the HTTP layer yet, so a store
+  exception drops the request rather than returning a clean
+  500 JSON body. Client retries are safe (deterministic ids,
+  idempotent cancel/leave), but a real deployment should add
+  the handler and structured logging before members depend on
+  it. Likewise there is still no app-level authentication:
+  anyone who can reach the service can book, cancel or list
+  names and emails, which is why `deploy.sh` is private by
+  default.
+
+
 ## Run it locally
 
 ```bash
@@ -206,12 +348,12 @@ python3 -m pytest tests/ -q
    document. The offer-expiry revisit stays parked: there is
    no no-show data yet, and direct promotion is what the
    transaction now makes safe.
-4. **Day 4 (this commit):** deploy wiring — slim Dockerfile,
+4. **Day 4:** deploy wiring — slim Dockerfile,
    `deploy.sh` (Sydney, scale-to-zero, private by default,
    least-privilege runtime account, `--dry-run`), fail-fast env
    validation, prefixed Firestore collections. Nothing deployed.
-5. **Day 5:** cost notes with a tested estimator at studio
-   volume, failure modes, case finished.
+5. **Day 5 (this commit):** cost notes with a tested
+   estimator at studio volume, failure modes, case finished.
 
 ## 2026-12-21 — day 1
 
@@ -266,3 +408,29 @@ executable bit. Honest limits: nothing deployed, no image built,
 no `gcloud` command run against a real project, and there is
 still no app-level authentication, so a real studio deployment
 needs auth first. Cost notes and failure modes are day 5.
+
+## 2026-12-25 — day 5, case finished
+
+Cost model and failure modes close the case. `cost_estimate.py`
+counts reads and writes exactly from the request paths —
+including the timetable listing fan-out, `C + K(B + W)` reads,
+which turns out to be the whole story: at small-studio volume
+(136 requests/day) Cloud Run compute and Firestore writes sit
+inside the assumed free allowances, but reads cross the assumed
+50k/day free quota in month 1 and the modelled bill rises from
+$2.24/month to $29.15/month by month 6 on retained history
+alone, same traffic. All rates are labelled assumptions to
+verify (December 2026, `australia-southeast1`); nothing is
+deployed, so there is no bill to check against and no live
+numbers are claimed. The README now also writes down the
+failure modes: cold start as latency-only with safe retries,
+the last-spot race already closed transactionally at the price
+of per-class contention, promotion atomic with its cancellation
+but silent (no notification seam yet, and a lost response means
+a retried cancel does not repeat the `promoted` list), rollback
+as a Cloud Run traffic shift that cannot undo data the bad
+revision wrote, and the missing top-level error handler and
+app-level auth as the gaps a real studio deployment must close
+first. 11 new estimator tests (79 total). Case finished, 5/5;
+nothing deployed, `deploy.sh` still only ever run in
+`--dry-run`.
