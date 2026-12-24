@@ -61,7 +61,7 @@ does for a real user and what it honestly costs.
   Nothing is deployed yet; the deploy script has not been run
   against a real project.
 
-- `05 - CloudRun-ClassBookingApi` — **in progress, 4/5.**
+- `05 - CloudRun-ClassBookingApi` — **finished, 5/5.**
   Class booking for a yoga/pilates studio on Cloud Run +
   Firestore: sessions with fixed capacity, members book a spot,
   a full class is a clean 409, cancelling frees the spot.
@@ -80,9 +80,16 @@ does for a real user and what it honestly costs.
   (scale-to-zero, capped instances, private by default,
   runtime account with `roles/datastore.user` only, prefixed
   `classbooking_` collections so they cannot collide with the
-  earlier waitlist case). Cost notes follow on day 5. Nothing
-  is deployed yet; the deploy script has only run in
-  `--dry-run`.
+  earlier waitlist case). Day 5 closes with a tested cost
+  estimator and failure modes, 79 tests: Firestore reads bind
+  first and it is not close — the timetable listing re-streams
+  bookings and waitlist per listed class, so a small studio
+  models at $2.24/month in month 1 and $29.15/month by month 6
+  on retained history alone, while Cloud Run compute and
+  Firestore writes stay inside the assumed free allowances.
+  Nothing is deployed yet; the deploy script has only run in
+  `--dry-run`, and app-level auth plus per-class queries come
+  before a real studio.
 
 ## How the cases are built
 
