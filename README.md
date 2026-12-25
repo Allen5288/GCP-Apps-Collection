@@ -90,6 +90,15 @@ does for a real user and what it honestly costs.
   Nothing is deployed yet; the deploy script has only run in
   `--dry-run`, and app-level auth plus per-class queries come
   before a real studio.
+- `06 - CloudRun-ToolHireApi` — **in progress, 1/5.**
+  Hire desk for a community tool library on Cloud Run +
+  Firestore: catalogue, checkout and return, with availability,
+  overdue and late fee all derived from the hire records on
+  every read (never stored flags), and deterministic ids so a
+  retried checkout cannot hire a tool twice. Day 1 is the core
+  (22 tests, in-memory store); reservations, transactional
+  checkout, deploy wiring and cost notes follow. Nothing is
+  deployed yet.
 
 ## How the cases are built
 
