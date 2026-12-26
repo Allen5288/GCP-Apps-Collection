@@ -94,3 +94,90 @@ def test_return_before_checkout_rejected():
         "POST", f"/hires/{hire['id']}/return",
         {"returned_at": (NOW - timedelta(days=1)).isoformat()}, store, NOW)
     assert status == 400
+
+
+# --- day 2: reservations -------------------------------------------------
+
+def reserve(store, tool_id, member="Jo", start_days=5, end_days=7, now=NOW):
+    return handle_request(
+        "POST", "/reservations",
+        {"tool_id": tool_id, "member_name": member,
+         "starts_at": (now + timedelta(days=start_days)).isoformat(),
+         "ends_at": (now + timedelta(days=end_days)).isoformat()}, store, now)
+
+
+def test_reserve_overlap_adjacent_and_idempotent():
+    store = InMemoryStore()
+    tool = setup_tool(store)
+    status, res = reserve(store, tool["id"])
+    assert status == 201 and res["status"] == "upcoming"
+    status, retry = reserve(store, tool["id"])
+    assert status == 200 and retry["id"] == res["id"]
+    assert reserve(store, tool["id"], member="Sam", start_days=6, end_days=8)[0] == 409
+    # Back-to-back from the first reservation's end is fine.
+    assert reserve(store, tool["id"], member="Sam", start_days=7, end_days=9)[0] == 201
+    status, payload = handle_request(
+        "GET", f"/reservations?tool_id={tool['id']}&status=upcoming",
+        None, store, NOW)
+    assert len(payload["reservations"]) == 2
+    status, view = handle_request("GET", f"/tools/{tool['id']}", None, store, NOW)
+    assert view["next_reservation_id"] == res["id"]
+
+
+def test_reserve_against_active_and_overdue_hire():
+    store = InMemoryStore()
+    tool = setup_tool(store)
+    checkout(store, tool["id"], due_days=3)
+    # Overlapping the hire window conflicts; starting at due is fine.
+    assert reserve(store, tool["id"], start_days=2, end_days=4)[0] == 409
+    assert reserve(store, tool["id"], start_days=3, end_days=5)[0] == 201
+
+
+def test_cancel_frees_window_and_rebook_revives():
+    store = InMemoryStore()
+    tool = setup_tool(store)
+    _, res = reserve(store, tool["id"])
+    status, cancelled = handle_request(
+        "POST", f"/reservations/{res['id']}/cancel", {}, store, NOW)
+    assert status == 200 and cancelled["status"] == "cancelled"
+    status, again = handle_request(
+        "POST", f"/reservations/{res['id']}/cancel", {}, store, NOW)
+    assert status == 200 and again["cancelled_at"] == cancelled["cancelled_at"]
+    # Another member can now take the window.
+    assert reserve(store, tool["id"], member="Sam")[0] == 201
+
+
+def test_walkin_cannot_steal_reserved_window_but_reserver_can_pick_up():
+    store = InMemoryStore()
+    tool = setup_tool(store)
+    _, res = reserve(store, tool["id"], member="Jo", start_days=2, end_days=4)
+    # Sam wants it for 3 days, overlapping Jo's booking: 409.
+    assert checkout(store, tool["id"], member="Sam", due_days=3)[0] == 409
+    # A short hire ending before Jo's window starts is fine.
+    store2 = InMemoryStore()
+    tool2 = setup_tool(store2)
+    reserve(store2, tool2["id"], member="Jo", start_days=2, end_days=4)
+    assert checkout(store2, tool2["id"], member="Sam", due_days=2)[0] == 201
+    # Jo picks up early; the reservation becomes fulfilled.
+    status, hire = checkout(store, tool["id"], member="jo", due_days=3)
+    assert status == 201
+    status, view = handle_request(
+        "GET", f"/reservations/{res['id']}", None, store, NOW)
+    assert view["status"] == "fulfilled"
+    assert view["fulfilled_hire_id"] == hire["id"]
+    assert handle_request(
+        "POST", f"/reservations/{res['id']}/cancel", {}, store, NOW)[0] == 409
+
+
+def test_reservation_errors_are_clean():
+    store = InMemoryStore()
+    tool = setup_tool(store)
+    assert reserve(store, "nope")[0] == 404
+    assert handle_request("GET", "/reservations/nope", None, store, NOW)[0] == 404
+    assert handle_request(
+        "POST", "/reservations/nope/cancel", {}, store, NOW)[0] == 404
+    assert handle_request(
+        "GET", "/reservations?status=missing", None, store, NOW)[0] == 400
+    bad = {"tool_id": tool["id"], "member_name": "Jo",
+           "starts_at": NOW.isoformat(), "ends_at": NOW.isoformat()}
+    assert handle_request("POST", "/reservations", bad, store, NOW)[0] == 400
