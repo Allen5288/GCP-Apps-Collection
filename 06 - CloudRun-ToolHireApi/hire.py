@@ -16,6 +16,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 MAX_HIRE_DAYS = 28
+MAX_RESERVATION_LEAD_DAYS = 90
 MAX_RATE_CENTS = 100_000  # $1,000/day sanity cap, not a price list
 MAX_DEPOSIT_CENTS = 1_000_000
 
@@ -87,6 +88,15 @@ def build_tool(fields: dict, now: datetime) -> dict:
     }
 
 
+def _member_contact(body: dict) -> str:
+    contact = body.get("member_contact", "")
+    if contact is None:
+        contact = ""
+    if not isinstance(contact, str) or len(contact) > 120:
+        raise ValidationError("member_contact must be a string of at most 120 characters")
+    return contact.strip()
+
+
 def validate_hire(body, now: datetime) -> dict:
     if not isinstance(body, dict):
         raise ValidationError("body must be a JSON object")
@@ -95,15 +105,10 @@ def validate_hire(body, now: datetime) -> dict:
         raise ValidationError("due_at must be in the future")
     if due_at > now + timedelta(days=MAX_HIRE_DAYS):
         raise ValidationError(f"due_at must be within {MAX_HIRE_DAYS} days")
-    contact = body.get("member_contact", "")
-    if contact is None:
-        contact = ""
-    if not isinstance(contact, str) or len(contact) > 120:
-        raise ValidationError("member_contact must be a string of at most 120 characters")
     return {
         "tool_id": _require_text(body, "tool_id"),
         "member_name": _require_text(body, "member_name"),
-        "member_contact": contact.strip(),
+        "member_contact": _member_contact(body),
         "due_at": due_at,
     }
 
@@ -146,7 +151,8 @@ def late_days(hire: dict, when: datetime) -> int:
     return math.ceil((when - due).total_seconds() / 86400)
 
 
-def with_status(tool: dict, hires: list[dict], now: datetime) -> dict:
+def with_status(tool: dict, hires: list[dict], now: datetime,
+                reservations: list[dict] | None = None) -> dict:
     hire = active_hire_for(tool["id"], hires)
     result = dict(tool)
     if hire is None:
@@ -158,6 +164,11 @@ def with_status(tool: dict, hires: list[dict], now: datetime) -> dict:
             due_at=hire["due_at"],
             overdue=is_overdue(hire, now),
         )
+    upcoming = next_reservation(tool["id"], reservations or [], now)
+    result.update(
+        next_reservation_id=upcoming["id"] if upcoming else None,
+        next_reservation_at=upcoming["starts_at"] if upcoming else None,
+    )
     return result
 
 
@@ -181,3 +192,128 @@ def sorted_tools(tools: list[dict]) -> list[dict]:
 
 def sorted_hires(hires: list[dict]) -> list[dict]:
     return sorted(hires, key=lambda h: h["due_at"])
+
+
+def validate_reservation(body, now: datetime) -> dict:
+    """A booking ahead: [starts_at, ends_at), half-open like a hire.
+
+    Half-open is the whole overlap rule: one member returning /
+    finishing at 09:00 and the next starting at 09:00 do not clash,
+    so back-to-back bookings are allowed without a fudge gap.
+    """
+    if not isinstance(body, dict):
+        raise ValidationError("body must be a JSON object")
+    starts_at = parse_instant(body.get("starts_at"), "starts_at")
+    ends_at = parse_instant(body.get("ends_at"), "ends_at")
+    if ends_at <= starts_at:
+        raise ValidationError("ends_at must be after starts_at")
+    if ends_at <= now:
+        raise ValidationError("ends_at must be in the future")
+    if starts_at > now + timedelta(days=MAX_RESERVATION_LEAD_DAYS):
+        raise ValidationError(
+            f"starts_at must be within {MAX_RESERVATION_LEAD_DAYS} days")
+    if ends_at - starts_at > timedelta(days=MAX_HIRE_DAYS):
+        raise ValidationError(f"a reservation can be at most {MAX_HIRE_DAYS} days")
+    return {
+        "tool_id": _require_text(body, "tool_id"),
+        "member_name": _require_text(body, "member_name"),
+        "member_contact": _member_contact(body),
+        "starts_at": starts_at,
+        "ends_at": ends_at,
+    }
+
+
+def build_reservation(fields: dict, now: datetime) -> dict:
+    """Deterministic id from tool + member + window, like hires."""
+    start_iso, end_iso = fields["starts_at"].isoformat(), fields["ends_at"].isoformat()
+    key = f"{fields['tool_id']}|{fields['member_name'].lower()}|{start_iso}|{end_iso}"
+    return {
+        "id": f"reservation-{_short_hash(key)}",
+        "tool_id": fields["tool_id"],
+        "member_name": fields["member_name"],
+        "member_contact": fields["member_contact"],
+        "starts_at": start_iso,
+        "ends_at": end_iso,
+        "created_at": now.isoformat(),
+        "cancelled_at": None,
+        "fulfilled_at": None,
+        "fulfilled_hire_id": None,
+    }
+
+
+def windows_overlap(a_start, a_end, b_start, b_end) -> bool:
+    """Half-open [start, end) overlap; a_end=None means open-ended."""
+    if b_end is not None and a_start >= b_end:
+        return False
+    if a_end is not None and b_start >= a_end:
+        return False
+    return True
+
+
+def reservation_conflict(tool_id, starts_at, ends_at, hires, reservations,
+                         now, ignore_reservation_id=None):
+    """First record blocking [starts_at, ends_at) for a tool, or None.
+
+    Consistency with day-1 derived availability: an unreturned hire
+    occupies [checked_out_at, due_at) -- so a reservation starting
+    at/after the due instant is fine while the tool is still out --
+    but a hire already overdue at ``now`` occupies open-endedly,
+    because nobody knows when it is coming back, so it blocks every
+    later window until it is returned. (A reservation made before
+    the due instant, for after it, stands even if that hire later
+    runs late -- the desk chases the late return, it does not
+    silently cancel the booking.) Returned hires and cancelled/fulfilled
+    reservations block nothing.
+    """
+    for hire in hires:
+        if hire["tool_id"] != tool_id or hire.get("returned_at"):
+            continue
+        hire_start = parse_instant(hire["checked_out_at"], "checked_out_at")
+        due = parse_instant(hire["due_at"], "due_at")
+        # Open-ended only when already overdue now; otherwise the
+        # hire blocks up to its due instant and no further.
+        hire_end = None if due < now else due
+        if windows_overlap(starts_at, ends_at, hire_start, hire_end):
+            return {"kind": "hire", "id": hire["id"]}
+    for res in reservations:
+        if res["tool_id"] != tool_id or res.get("cancelled_at"):
+            continue
+        if res.get("fulfilled_at") or res["id"] == ignore_reservation_id:
+            continue
+        if windows_overlap(
+                starts_at, ends_at,
+                parse_instant(res["starts_at"], "starts_at"),
+                parse_instant(res["ends_at"], "ends_at")):
+            return {"kind": "reservation", "id": res["id"],
+                    "member_name": res["member_name"]}
+    return None
+
+
+def reservation_view(reservation: dict, now: datetime) -> dict:
+    """Status derived on read; only cancel/fulfil events are stored."""
+    result = dict(reservation)
+    if reservation.get("cancelled_at"):
+        status = "cancelled"
+    elif reservation.get("fulfilled_at"):
+        status = "fulfilled"
+    elif parse_instant(reservation["ends_at"], "ends_at") <= now:
+        status = "expired"
+    elif parse_instant(reservation["starts_at"], "starts_at") <= now:
+        status = "current"
+    else:
+        status = "upcoming"
+    result["status"] = status
+    return result
+
+
+def next_reservation(tool_id, reservations, now):
+    """Earliest live reservation that has not ended yet, or None."""
+    live = [r for r in reservations
+            if r["tool_id"] == tool_id and not r.get("cancelled_at")
+            and not r.get("fulfilled_at")
+            and parse_instant(r["ends_at"], "ends_at") > now]
+    return min(live, key=lambda r: r["starts_at"]) if live else None
+
+
+def sorted_reservations(reservations: list[dict]) -> list[dict]:
+    return sorted(reservations, key=lambda r: (r["starts_at"], r["ends_at"]))

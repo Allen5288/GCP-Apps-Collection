@@ -6,35 +6,39 @@ few days at a time; the desk needs to know what is on the shelf,
 who has what, and what is overdue — without a spreadsheet that two
 volunteers edit at once. Day 1 builds the core: catalogue, checkout,
 return, and overdue/late-fee figures derived from the hire records
-on every read.
+on every read. Day 2 adds reservations: book a tool ahead for a
+date range, with overlap checks against active hires and existing
+reservations.
 
-## Status: in progress, 1/5
+## Status: in progress, 2/5
 
 Nothing is deployed. No image has been built, no Cloud Run service
 exists, and no Firestore collection has been created. The code runs
-locally against an in-memory store and is tested that way (22
+locally against an in-memory store and is tested that way (38
 tests); the Firestore store is code-only, with the client imported
 lazily so tests need no GCP libraries or credentials.
 
-## Files (day 1)
+## Files (days 1-2)
 
-- `hire.py` — pure rules, no GCP imports: tool/hire validation,
-  deterministic ids, and availability, overdue and late fee all
-  derived from hire records on every read (never stored flags, so
+- `hire.py` — pure rules, no GCP imports: tool/hire/reservation
+  validation, deterministic ids, half-open window overlap, and
+  availability, overdue, late fee and reservation status all
+  derived from the records on every read (never stored flags, so
   the shelf list cannot disagree with who actually has the tool).
 - `main.py` — stdlib-only HTTP layer, same pattern as the earlier
   cases. `handle_request(method, path, body, store)` is the whole
   API surface, so tests need no server or credentials. Storage is
-  a seam over two collections (`tools`, `hires`, prefixed
+  a seam over three collections (`tools`, `hires`, `reservations`,
+  prefixed
   `toolhire_` when deployed): `InMemoryStore` for tests/local,
   `FirestoreStore` for the real collections.
 - `requirements.txt` — one pinned dependency
   (`google-cloud-firestore==2.19.0`, same as the earlier cases),
   imported lazily.
 - `tests/` — pure-rule tests and API tests through
-  `handle_request`: 22 in total.
+  `handle_request`: 38 in total.
 
-## API (day 1)
+## API (days 1-2)
 
 - `GET /health` — `{"status": "ok", "service": "tool-hire-api"}`
 - `POST /tools` — `{name, category, daily_rate_cents?,
@@ -51,7 +55,10 @@ lazily so tests need no GCP libraries or credentials.
   the future and within 28 days. A tool already on hire is a clean
   409. The hire id is deterministic (tool + member + due instant),
   so a retried checkout returns the existing hire (200) instead of
-  hiring the tool twice.
+  hiring the tool twice. A checkout whose window overlaps someone
+  else's reservation is a 409 — a walk-in cannot steal a booked
+  tool; the reserver picking up (early is fine) fulfils their
+  reservation with this hire.
 - `GET /hires` — hires in due order with derived `status`
   (`active` / `overdue` / `returned`), `late_days` and
   `late_fee_cents` (started days past due × the tool's daily
@@ -61,6 +68,26 @@ lazily so tests need no GCP libraries or credentials.
   `returned_at`, defaults to now; cannot be before checkout).
   Idempotent: returning twice returns the first return, late fee
   included, and the tool is immediately hireable again.
+
+- `POST /reservations` — `{tool_id, member_name, member_contact?,
+  starts_at, ends_at}`. The window is half-open
+  `[starts_at, ends_at)`: back-to-back bookings (one ends 09:00,
+  the next starts 09:00) do not clash. At most 28 days long,
+  starting within 90 days, timezone offsets required. Overlap
+  with an existing reservation, or with an active hire's window
+  up to its due instant, is a clean 409; a reservation starting
+  at/after the due instant is fine while the tool is still out,
+  but a hire already overdue blocks every later window until it
+  is returned, because the return time is unknown. Deterministic
+  id (tool + member + window), so a retry returns the existing
+  reservation (200), and re-booking after cancelling revives it.
+- `GET /reservations` — in start order with derived `status`
+  (`upcoming` / `current` / `expired` / `cancelled` /
+  `fulfilled`); optional `?tool_id=` and `?status=` filters.
+- `GET /reservations/{id}` — one reservation with derived status.
+- `POST /reservations/{id}/cancel` — idempotent; cancelling frees
+  the window at once. A fulfilled or already-ended reservation
+  cannot be cancelled (409).
 
 ## Run locally
 
@@ -75,26 +102,32 @@ Firestore store is selected, collections prefixed `toolhire_`
 untested against a real project; day 4 replaces the silent
 fallback with fail-fast config validation before anything deploys.
 
-## Honest limits (day 1)
+## Honest limits (day 2)
 
-- Checkout is read-check-write without a transaction: two desks
-  checking out the same tool at the same instant could both pass
-  the availability check. Deterministic ids stop a retried
-  checkout, not two different members racing. Day 3 closes this.
+- Checkout and reservation are read-check-write without a
+  transaction: two desks acting at the same instant could both
+  pass the overlap check. Deterministic ids stop retries, not two
+  different members racing. Day 3 closes this.
 - No authentication: anyone who can reach the service can hire and
   return tools. App-level auth (or keeping the service private)
   comes before a real library, as with the earlier cases.
-- Listing streams the whole `hires` collection to derive status,
-  so reads follow retained history — the cost shape day 5 models.
+- Listing streams the whole `hires` (and now `reservations`)
+  collection to derive status, so reads follow retained history —
+  the cost shape day 5 models.
+- A reservation made before a hire's due instant, for after it,
+  stands even if that hire later runs late: the desk chases the
+  late return rather than the system silently cancelling the
+  booking. No reminder is sent to either member yet.
 - Deposits are recorded per tool but no payment is taken or held;
   late fees are figures for the desk, not charges.
 
 ## Plan (5 days)
 
-- Day 1 (this commit): catalogue, checkout/return, derived
+- Day 1 (done, PR #33): catalogue, checkout/return, derived
   availability/overdue/late fee, idempotent ids, tests.
-- Day 2: reservations — book a tool ahead for a date range, with
-  overlap checks against active hires and existing reservations.
+- Day 2 (this commit): reservations — book a tool ahead for a date
+  range, with overlap checks against active hires and existing
+  reservations.
 - Day 3: transactional checkout/return so the same tool cannot go
   to two members at once (version bump on the tool document, the
   pattern from the class booking case).
@@ -113,3 +146,18 @@ the shelf list and the hire ledger cannot drift apart. Overdue
 and late fee are derived the same way, which makes the morning
 chase-up list just `GET /hires?status=overdue`. 22 tests pass
 locally against the in-memory store; nothing deployed.
+
+## 2026-12-27 — day 2: reservations
+
+Members can now book a tool ahead instead of hoping it is on the
+shelf. Windows are half-open, so back-to-back bookings share the
+boundary instant without clashing, and the overlap rule reuses the
+day-1 derived picture rather than adding a stored calendar: an
+active hire blocks up to its due instant, an overdue hire blocks
+everything until it comes back, and cancelled or fulfilled
+reservations block nothing. Checkout respects bookings too — a
+walk-in cannot take a tool through someone else's window, while
+the reserver picking up fulfils the reservation. Reservation
+status is derived on read like everything else; only the cancel
+and fulfil events are stored. 38 tests pass locally against the
+in-memory store; nothing deployed.
