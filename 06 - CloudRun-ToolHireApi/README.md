@@ -8,37 +8,49 @@ volunteers edit at once. Day 1 builds the core: catalogue, checkout,
 return, and overdue/late-fee figures derived from the hire records
 on every read. Day 2 adds reservations: book a tool ahead for a
 date range, with overlap checks against active hires and existing
-reservations.
+reservations. Day 3 makes checkout, return and reservation
+transactional, so the same tool cannot go to two members at once
+when two desks act at the same instant.
 
-## Status: in progress, 2/5
+## Status: in progress, 3/5
 
 Nothing is deployed. No image has been built, no Cloud Run service
 exists, and no Firestore collection has been created. The code runs
-locally against an in-memory store and is tested that way (38
-tests); the Firestore store is code-only, with the client imported
-lazily so tests need no GCP libraries or credentials.
+locally against an in-memory store and is tested that way (45
+tests, including threaded races and a fake-Firestore retry); the
+Firestore store is code-only, with the client imported lazily so
+tests need no GCP libraries or credentials.
 
-## Files (days 1-2)
+## Files (days 1-3)
 
 - `hire.py` — pure rules, no GCP imports: tool/hire/reservation
   validation, deterministic ids, half-open window overlap, and
   availability, overdue, late fee and reservation status all
   derived from the records on every read (never stored flags, so
   the shelf list cannot disagree with who actually has the tool).
+  Day 3 adds `hire_version` on the tool document plus its bump
+  helper — the transaction contention anchor, stripped from API
+  payloads so it never becomes a stored availability flag.
 - `main.py` — stdlib-only HTTP layer, same pattern as the earlier
   cases. `handle_request(method, path, body, store)` is the whole
   API surface, so tests need no server or credentials. Storage is
   a seam over three collections (`tools`, `hires`, `reservations`,
   prefixed
   `toolhire_` when deployed): `InMemoryStore` for tests/local,
-  `FirestoreStore` for the real collections.
+  `FirestoreStore` for the real collections. Day 3 runs every
+  mutating request inside `store.transact(...)`: locally a lock
+  plus rollback, in Firestore a real transaction with buffered
+  writes (all reads before all writes) anchored on the
+  `hire_version` bump.
 - `requirements.txt` — one pinned dependency
   (`google-cloud-firestore==2.19.0`, same as the earlier cases),
   imported lazily.
 - `tests/` — pure-rule tests and API tests through
-  `handle_request`: 38 in total.
+  `handle_request`, plus day-3 transaction tests (threaded
+  checkout/reservation races, return-vs-checkout race, version
+  bump bookkeeping, rollback, fake-Firestore retry): 45 in total.
 
-## API (days 1-2)
+## API (days 1-3)
 
 - `GET /health` — `{"status": "ok", "service": "tool-hire-api"}`
 - `POST /tools` — `{name, category, daily_rate_cents?,
@@ -89,6 +101,14 @@ lazily so tests need no GCP libraries or credentials.
   the window at once. A fulfilled or already-ended reservation
   cannot be cancelled (409).
 
+Every mutating endpoint above runs in one transaction anchored
+on the tool document: the overlap check, the write and the
+`hire_version` bump commit together or not at all, so a racing
+second desk re-decides on fresh data and gets a clean 409 (or
+the idempotent 200 for its own retry). Requests that change
+nothing — retries, conflicts, idempotent return/cancel — do not
+bump the version, so they add no contention.
+
 ## Run locally
 
 ```bash
@@ -102,12 +122,13 @@ Firestore store is selected, collections prefixed `toolhire_`
 untested against a real project; day 4 replaces the silent
 fallback with fail-fast config validation before anything deploys.
 
-## Honest limits (day 2)
+## Honest limits (day 3)
 
-- Checkout and reservation are read-check-write without a
-  transaction: two desks acting at the same instant could both
-  pass the overlap check. Deterministic ids stop retries, not two
-  different members racing. Day 3 closes this.
+- The transaction serialises changes per tool on its document:
+  right at library volume, but a single very popular tool would
+  see Firestore retries under heavy simultaneous demand. The
+  Firestore path is proven only against a fake client that mimics
+  the retry contract, not a real project.
 - No authentication: anyone who can reach the service can hire and
   return tools. App-level auth (or keeping the service private)
   comes before a real library, as with the earlier cases.
@@ -125,12 +146,12 @@ fallback with fail-fast config validation before anything deploys.
 
 - Day 1 (done, PR #33): catalogue, checkout/return, derived
   availability/overdue/late fee, idempotent ids, tests.
-- Day 2 (this commit): reservations — book a tool ahead for a date
+- Day 2 (done, PR #34): reservations — book a tool ahead for a date
   range, with overlap checks against active hires and existing
   reservations.
-- Day 3: transactional checkout/return so the same tool cannot go
-  to two members at once (version bump on the tool document, the
-  pattern from the class booking case).
+- Day 3 (this commit): transactional checkout/return/reservation
+  so the same tool cannot go to two members at once (version bump
+  on the tool document, the pattern from the class booking case).
 - Day 4: deploy wiring — Dockerfile, `deploy.sh` (Sydney,
   scale-to-zero, private by default, least-privilege runtime
   account, `--dry-run`), fail-fast env config. NOT RUN.
@@ -161,3 +182,19 @@ the reserver picking up fulfils the reservation. Reservation
 status is derived on read like everything else; only the cancel
 and fulfil events are stored. 38 tests pass locally against the
 in-memory store; nothing deployed.
+
+## 2026-12-28 — day 3: transactional checkout
+
+The day-1/2 race is closed: checkout, return, reservation and
+cancel now run inside one transaction per request, anchored on a
+`hire_version` bump on the tool document — the same pattern the
+class booking case used for its last spot. A query read alone
+would not notice a rival's brand-new hire document, but both
+rivals write the tool document, so Firestore aborts and retries
+one of them and it re-decides on fresh data, usually as a clean
+409; locally a lock plus rollback gives the same guarantee.
+Availability stays derived from the hire records — the version is
+only a contention anchor and is stripped from API payloads.
+45 tests pass locally (38 existing + 7 new: threaded races, a
+return-vs-checkout race, version bookkeeping, rollback and a
+fake-Firestore retry); nothing deployed.
