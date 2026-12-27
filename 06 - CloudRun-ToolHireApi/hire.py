@@ -84,8 +84,25 @@ def build_tool(fields: dict, now: datetime) -> dict:
     return {
         "id": f"{_slug(fields['name'])}-{_short_hash(key)}",
         **fields,
+        # Day 3 contention anchor, bumped inside the transaction
+        # on every hire/reservation change for this tool, so two
+        # desks racing both write this document and Firestore
+        # retries the loser. Never exposed in API payloads
+        # (with_status strips it); availability stays derived.
+        "hire_version": 0,
         "created_at": now.isoformat(),
     }
+
+
+def bump_hire_version(tool: dict) -> dict:
+    """Copy of the tool doc with hire_version incremented.
+
+    Tools created before day 3 have no field; they start at 0.
+    """
+    version = tool.get("hire_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        version = 0
+    return {**tool, "hire_version": version + 1}
 
 
 def _member_contact(body: dict) -> str:
@@ -154,7 +171,7 @@ def late_days(hire: dict, when: datetime) -> int:
 def with_status(tool: dict, hires: list[dict], now: datetime,
                 reservations: list[dict] | None = None) -> dict:
     hire = active_hire_for(tool["id"], hires)
-    result = dict(tool)
+    result = {k: v for k, v in tool.items() if k != "hire_version"}
     if hire is None:
         result.update(status="available", current_hire_id=None, due_at=None, overdue=False)
     else:
