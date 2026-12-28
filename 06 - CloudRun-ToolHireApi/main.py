@@ -1,14 +1,19 @@
-"""Community tool library hire desk — Cloud Run entry point (day 3).
+"""Community tool library hire desk — Cloud Run entry point (day 4).
 
-Day 3 of 5: transactional checkout/return/reservation on top of
-the day-1 hire desk and day-2 reservations. Nothing is deployed:
-no image, no Cloud Run service, no Firestore collection. The
-transport is stdlib-only, like the earlier cases in this
+Day 4 of 5: deploy wiring on top of the day-1 hire desk, day-2
+reservations and day-3 transactional checkout. Still nothing is
+deployed: no image built, no Cloud Run service, no Firestore
+collection, and ``deploy.sh`` has only ever run in ``--dry-run``.
+The transport is stdlib-only, like the earlier cases in this
 collection: ``handle_request`` is the whole API surface (method,
 path, JSON body in; status, JSON-able dict out), so tests
 exercise it with no server, no credentials and no network.
-Running this file directly serves it with ``http.server`` for
-local poking.
+Running this file directly serves it with ``http.server``;
+``config.load_config`` validates the environment first, so a bad
+``PORT`` / ``TOOLHIRE_USE_LOCAL`` / prefix stops startup naming
+the variable instead of silently falling back to the wrong store
+(the days 1-3 behaviour day 4 removes). Local runs say so:
+``TOOLHIRE_USE_LOCAL=1 python3 main.py``.
 
 Storage is a seam over three collections, ``tools``, ``hires``
 and ``reservations``: ``InMemoryStore`` for tests/local runs,
@@ -34,7 +39,7 @@ from __future__ import annotations
 
 import copy
 import json
-import os
+import sys
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -60,6 +65,8 @@ from hire import (
     validate_tool,
     with_status,
 )
+
+from config import Config, ConfigError, load_config
 
 COLLECTIONS = ("tools", "hires", "reservations")
 DEFAULT_PREFIX = "toolhire_"
@@ -165,11 +172,10 @@ class FirestoreStore:
     """Firestore-backed store; client imported lazily on first use.
 
     Not exercised against a real project; the tests inject a
-    fake client. Day 4 adds the deploy wiring and fail-fast env
-    validation; until then a missing GCP_PROJECT simply selects
-    the in-memory store in ``default_store`` — convenient
-    locally, and exactly the silent fallback day 4 removes
-    before anything deploys.
+    fake client. Day 4 wires it for deployment (Dockerfile,
+    ``deploy.sh``, fail-fast ``config.py``): the store is chosen
+    from validated config in ``default_store``, never by a
+    silent fall-back when an env var is missing or mistyped.
 
     Day 3: mutating requests run in a real Firestore
     transaction (``transact``). Every hire/reservation change
@@ -253,11 +259,29 @@ def _touch_tool(tx, tool) -> None:
         tx.put("tools", bump_hire_version(tool))
 
 
-def default_store():
-    if os.environ.get("TOOLHIRE_USE_LOCAL") == "1" or not os.environ.get("GCP_PROJECT"):
-        return InMemoryStore()
-    prefix = os.environ.get("TOOLHIRE_COLLECTION_PREFIX", DEFAULT_PREFIX)
-    return FirestoreStore(project=os.environ["GCP_PROJECT"], prefix=prefix)
+_default_store = None
+
+
+def default_store(config: Config | None = None):
+    """The process-wide store, built from validated config.
+
+    A bad env var raises ConfigError here, at startup, naming
+    the variable — never a silent fall-back to the wrong store.
+    Firestore unless TOOLHIRE_USE_LOCAL explicitly says local;
+    on Cloud Run deploy.sh sets GCP_PROJECT and the prefix and
+    never sets TOOLHIRE_USE_LOCAL.
+    """
+    global _default_store
+    if _default_store is None:
+        cfg = config or load_config()
+        if cfg.use_local:
+            _default_store = InMemoryStore()
+        else:
+            _default_store = FirestoreStore(
+                project=cfg.project,
+                prefix=cfg.collection_prefix,
+            )
+    return _default_store
 
 
 def _error(status: int, message: str) -> tuple[int, dict]:
@@ -465,9 +489,10 @@ def handle_request(method: str, path: str, body=None, store=None, now=None):
 MAX_BODY = 64 * 1024
 
 
-def serve() -> None:  # pragma: no cover - local poking only
-    store = default_store()
-    port = int(os.environ.get("PORT", "8080"))
+def serve(port: int | None = None) -> None:  # pragma: no cover - manual run
+    config = load_config()  # fail fast, before listening
+    store = default_store(config)
+    port = port or config.port
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status: int, payload: dict) -> None:
@@ -515,4 +540,8 @@ def serve() -> None:  # pragma: no cover - local poking only
 
 
 if __name__ == "__main__":  # pragma: no cover
-    serve()
+    try:
+        serve()
+    except ConfigError as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
