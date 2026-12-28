@@ -2,6 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self' https://*.run.app https://*.cloudfunctions.net http://localhost:* http://127.0.0.1:*; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="Interactive Google Cloud showcase by Allen Xie — Cloud Functions 2nd gen Async Register API, Terraform Event-Driven Cloud Run with least-privilege IAM, and GCS Image Resize Pipeline.">
@@ -24,7 +27,7 @@
     --accent:#0a6b4f;
     --accent-ink:#ffffff;
     --accent-soft:#dff0e8;
-    --gcp:#1a73e8;
+    --gcp:#1459b8;
     --gcp-soft:#e4effd;
     --amber:#9a5b13;
     --amber-soft:#fdf0d5;
@@ -248,7 +251,7 @@
       <a href="#cost">Cost Control</a>
       <a href="#add">Deploy Guide</a>
     </nav>
-    <a class="btn dark sm" href="https://github.com/Allen5288/GCP-Apps-Collection" target="_blank" rel="noopener">GitHub Repo ↗</a>
+    <a class="btn dark sm" href="https://github.com/Allen5288/GCP-Apps-Collection" target="_blank" rel="noopener noreferrer">GitHub Repo ↗</a>
   </div>
 </header>
 
@@ -553,7 +556,7 @@
         <h2 class="serif" style="margin:0;font-size:26px">One script to deploy or tear down on GCP</h2>
         <p>Run <span class="mono">GCP_PROJECT_ID=&lt;gemini-project&gt; ./showcase-deploy/deploy-showcase.sh</span> to go live in ~2 minutes, and <span class="mono">teardown-showcase.sh</span> to clean up anytime.</p>
       </div>
-      <a class="btn primary" href="https://github.com/Allen5288/GCP-Apps-Collection/tree/main/showcase-deploy" target="_blank" rel="noopener">Open Deploy Scripts ↗</a>
+      <a class="btn primary" href="https://github.com/Allen5288/GCP-Apps-Collection/tree/main/showcase-deploy" target="_blank" rel="noopener noreferrer">Open Deploy Scripts ↗</a>
     </div>
   </section>
 </main>
@@ -572,7 +575,7 @@
       <a href="https://allen5288.github.io/React-Apps-Collection/">React</a>
       <a href="https://allen5288.github.io/Devops-Apps-Collection/">DevOps</a>
     </div>
-    <div>Built by <strong>Allen Xie</strong> (Sydney, Australia) · Source code at <a href="https://github.com/Allen5288/GCP-Apps-Collection" target="_blank" rel="noopener">github.com/Allen5288/GCP-Apps-Collection</a></div>
+    <div>Built by <strong>Allen Xie</strong> (Sydney, Australia) · Source code at <a href="https://github.com/Allen5288/GCP-Apps-Collection" target="_blank" rel="noopener noreferrer">github.com/Allen5288/GCP-Apps-Collection</a></div>
   </div>
 </footer>
 
@@ -614,6 +617,50 @@ const PROJECTS = [
     stack: ["GCS Trigger", "CloudEvent", "Pure Python Rules", "pytest"],
     path: "02 - CloudFunctions-ImageResize/",
     labTarget: "resize"
+  },
+  {
+    id: "booking-reminders",
+    category: "events",
+    badge: "Complete · Cloud Functions",
+    badgeClass: "live",
+    title: "03 · Booking Reminders (Cloud Scheduler + Firestore)",
+    summary: "Daily reminder runner with timezone-safe range prefiltering, exact aware-instant checks, and idempotent reminder tracking.",
+    stack: ["Python 3.12", "Firestore", "Cloud Scheduler"],
+    path: "03 - CloudFunctions-BookingReminders/",
+    labTarget: "async"
+  },
+  {
+    id: "waitlist-api",
+    category: "cloudrun",
+    badge: "Complete · Cloud Run",
+    badgeClass: "live",
+    title: "04 · Waitlist API (FIFO Offers & Expiry Sweep)",
+    summary: "Fairness-checked waitlist service with atomic offer promotion, expiry sweeping, and hardened ThreadingHTTPServer endpoints.",
+    stack: ["Python 3.12", "Cloud Run", "Firestore"],
+    path: "04 - CloudRun-WaitlistApi/",
+    labTarget: "tf"
+  },
+  {
+    id: "class-booking-api",
+    category: "cloudrun",
+    badge: "Complete · Cloud Run",
+    badgeClass: "live",
+    title: "05 · Class Booking API (Transactional Capacity)",
+    summary: "Capacity-enforced class bookings using Firestore transaction streams and waitlist fallback with zero double-booking races.",
+    stack: ["Python 3.12", "Cloud Run", "Firestore Transactions"],
+    path: "05 - CloudRun-ClassBookingApi/",
+    labTarget: "tf"
+  },
+  {
+    id: "tool-hire-api",
+    category: "cloudrun",
+    badge: "Complete · Cloud Run",
+    badgeClass: "live",
+    title: "06 · Tool Hire API (Overlap-Safe Reservations)",
+    summary: "Equipment hire reservation API rejecting past start times and overlapping active bookings with transactional enforcement.",
+    stack: ["Python 3.12", "Cloud Run", "Firestore Transactions"],
+    path: "06 - CloudRun-ToolHireApi/",
+    labTarget: "tf"
   }
 ];
 
@@ -671,7 +718,7 @@ function renderProjects() {
       <div class="path">${esc(p.path)}</div>
       <div class="card-foot">
         <button class="btn primary sm" type="button" data-open-lab="${esc(p.labTarget)}">Open Lab ↓</button>
-        <a class="btn sm" href="https://github.com/Allen5288/GCP-Apps-Collection/tree/main/${encodeURIComponent(p.path.replace(/\/$/, ""))}" target="_blank" rel="noopener">Code ↗</a>
+        <a class="btn sm" href="https://github.com/Allen5288/GCP-Apps-Collection/tree/main/${encodeURIComponent(p.path.replace(/\/$/, ""))}" target="_blank" rel="noopener noreferrer">Code ↗</a>
       </div>
     </article>
   `).join("");
@@ -710,13 +757,15 @@ function logLine(box, cls, text) {
 }
 
 function sanitizeApiUrl(raw) {
-  if (!raw) return "";
+  if (!raw || typeof raw !== "string") return "";
   try {
     const parsed = new URL(raw.trim());
-    const isLocal = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
-    if (parsed.protocol === "https:" || (parsed.protocol === "http:" && isLocal)) {
-      return (parsed.origin + parsed.pathname).replace(/\/+$/, "");
-    }
+    const h = parsed.hostname.toLowerCase();
+    const isLocal = h === "localhost" || h === "127.0.0.1";
+    const isGcp = h.endsWith(".run.app") || h.endsWith(".cloudfunctions.net");
+    if (parsed.username || parsed.password) return "";
+    if (parsed.protocol === "https:" && (isGcp || isLocal)) return (parsed.origin + parsed.pathname).replace(/\/+$/, "");
+    if (parsed.protocol === "http:" && isLocal) return (parsed.origin + parsed.pathname).replace(/\/+$/, "");
   } catch (_) {}
   return "";
 }
@@ -737,7 +786,7 @@ async function connectLiveUrl(rawUrl) {
     return;
   }
   try {
-    const resp = await fetch(url + "/health");
+    const resp = await fetch(url + "/health", { signal: AbortSignal.timeout(8000) });
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     activeApiUrl = url;
     badge.textContent = "Live on GCP (us-central1)";

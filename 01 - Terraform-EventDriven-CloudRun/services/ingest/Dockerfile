@@ -14,4 +14,4 @@ COPY app.py .
 RUN useradd --create-home --shell /bin/bash appuser
 USER appuser
 
-CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "2", "--threads", "4", "app:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "1", "--threads", "20", "--timeout", "0", "app:app"]

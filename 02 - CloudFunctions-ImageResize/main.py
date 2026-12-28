@@ -118,25 +118,36 @@ class GcsStorage(StorageClient):
         self._client = client
 
     def download(self, bucket, blob):
-        return self._client.bucket(bucket).blob(blob).download_as_bytes()
+        try:
+            return self._client.bucket(bucket).blob(blob).download_as_bytes(timeout=30)
+        except Exception as exc:
+            if type(exc).__name__ == "NotFound":
+                raise FileNotFoundError(f"gcs object not found: {bucket}/{blob}") from None
+            raise
 
     def upload(self, bucket, blob, data, content_type):
         self._client.bucket(bucket).blob(blob).upload_from_string(
-            data, content_type=content_type
+            data, content_type=content_type, timeout=30
         )
+
+
+_default_gcs_storage = None
 
 
 def _default_storage():
     """The storage the handler uses when none is passed in.
 
     ``IMAGE_RESIZE_LOCAL_ROOT`` set → ``LocalStorage`` rooted there
-    (local runs, no credentials). Unset → ``GcsStorage`` (the
+    (local runs, no credentials). Unset → cached ``GcsStorage`` (the
     deployed function, where Application Default Credentials apply).
     """
+    global _default_gcs_storage
     root = os.environ.get("IMAGE_RESIZE_LOCAL_ROOT")
     if root:
         return LocalStorage(root)
-    return GcsStorage()
+    if _default_gcs_storage is None:
+        _default_gcs_storage = GcsStorage()
+    return _default_gcs_storage
 
 
 def _quarantine(storage, event, source_bytes, exc):

@@ -59,6 +59,9 @@ _daily_usage = {"day": "", "write": 0, "read": 0}
 # Creating them inside the handler would add the Firestore +
 # Pub/Sub handshake to every single signup.
 _db = firestore.Client(project=PROJECT)
+# Seconds to wait for Pub/Sub to confirm a publish.
+PUBLISH_TIMEOUT_SECONDS = 10
+
 _publisher = pubsub_v1.PublisherClient()
 _topic_path = _publisher.topic_path(PROJECT, TOPIC) if PROJECT else None
 
@@ -172,12 +175,14 @@ def _cors_headers(request):
         "Vary": "Origin",
         "X-Frame-Options": "DENY",
     }
-    if origin and (
-        origin in ALLOWED_ORIGINS
-        or origin.startswith("http://localhost:")
-        or origin.startswith("http://127.0.0.1:")
-    ):
+    if origin and origin in ALLOWED_ORIGINS:
         headers["Access-Control-Allow-Origin"] = origin
+    elif origin:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(origin)
+        if parsed.scheme in ("http", "https") and parsed.hostname in ("localhost", "127.0.0.1"):
+            headers["Access-Control-Allow-Origin"] = origin
     return headers
 
 
@@ -288,10 +293,17 @@ def register_user(request):
     # email and the name. No password hash, no internal ids: a
     # Pub/Sub message is a broadcast, and anything in it should be
     # safe for every subscriber to see.
-    _publisher.publish(
+    # Bounded wait: publish() returns a future, and an unreachable
+    # Pub/Sub must not hang the request until the function times out.
+    # On timeout/failure the exception propagates (500) and the
+    # user can retry; the registration stays "pending".
+    future = _publisher.publish(
         _topic_path,
         json.dumps({"email": email, "name": name}).encode("utf-8"),
     )
+    result = getattr(future, "result", None)
+    if callable(result):
+        result(timeout=PUBLISH_TIMEOUT_SECONDS)
 
     return _json_response({"email": email, "status": "pending"}, 202, request)
 
