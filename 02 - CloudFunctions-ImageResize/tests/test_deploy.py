@@ -152,7 +152,7 @@ def test_dry_run_grants_least_privilege_iam():
     assert f"--member=serviceAccount:{sa}" in out
     assert "--role=roles/storage.objectViewer" in out
     # Write, but only under the two prefixes the handler uses.
-    assert "--role=roles/storage.objectCreator" in out
+    assert "--role=roles/storage.objectUser" in out
     assert "objects/thumbs/" in out
     assert "objects/quarantine/" in out
     # No broad roles anywhere in the script, dry-run or real path.

@@ -34,10 +34,18 @@ trigger the function again and re-quarantine itself forever.
 """
 
 import io
+import warnings
 
 from PIL import Image, ImageOps
 
 from quarantine import is_quarantined
+
+# Decompression-bomb guard: Pillow warns above this many pixels and
+# raises DecompressionBombError above twice this. A tiny PNG can
+# declare a huge canvas, so the cap is explicit rather than left to
+# a Pillow default. Warnings are escalated to errors in resize.
+MAX_IMAGE_PIXELS = 50_000_000
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 # The three sizes every image gets, in pixels on the long edge.
 TARGET_SIZES = (128, 256, 512)
@@ -188,9 +196,12 @@ def resize_image_bytes(data, max_width, max_height, quality=DEFAULT_JPEG_QUALITY
     if not data:
         raise ValueError("empty image bytes: nothing to resize")
     try:
-        image = Image.open(io.BytesIO(data))
-        image.load()  # force the decode now, so a truncated file
-        # raises here instead of halfway through the resize.
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            image = Image.open(io.BytesIO(data))
+            image.load()  # force the decode now, so a truncated file
+            # raises here instead of halfway through the resize.
     except Exception as exc:
         raise ValueError(f"not a readable image: {exc}") from exc
     # Read the format before the transpose: exif_transpose returns
