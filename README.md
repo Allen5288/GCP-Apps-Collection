@@ -90,7 +90,7 @@ does for a real user and what it honestly costs.
   Nothing is deployed yet; the deploy script has only run in
   `--dry-run`, and app-level auth plus per-class queries come
   before a real studio.
-- `06 - CloudRun-ToolHireApi` — **in progress, 3/5.**
+- `06 - CloudRun-ToolHireApi` — **in progress, 4/5.**
   Hire desk for a community tool library on Cloud Run +
   Firestore: catalogue, checkout and return, with availability,
   overdue and late fee all derived from the hire records on
@@ -102,9 +102,14 @@ does for a real user and what it honestly costs.
   steal a booked window. Day 3 makes checkout, return and
   reservation transactional, anchored on a `hire_version` bump
   on the tool document, so two desks racing cannot hire the same
-  tool to two members (45 tests, in-memory store plus a
-  fake-Firestore retry). Deploy wiring and cost notes follow.
-  Nothing is deployed yet.
+  tool to two members. Day 4 adds the deploy wiring: slim
+  Dockerfile, fail-fast env config (no silent in-memory
+  fall-back), and `deploy.sh` for Cloud Run in Sydney
+  (scale-to-zero, capped instances, private by default,
+  runtime account with `roles/datastore.user` only, prefixed
+  `toolhire_` collections), 81 tests. Cost notes follow on
+  day 5. Nothing is deployed yet; the deploy script has only
+  run in `--dry-run`.
 
 ## How the cases are built
 
