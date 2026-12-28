@@ -182,8 +182,10 @@ class _CollectionRef:
     def document(self, doc_id):
         return _DocRef(self._client, self.name, doc_id)
 
-    def stream(self):
-        return [_Snapshot(d) for d in self._client.data[self.name].values()]
+    def stream(self, transaction=None):
+        if transaction is not None:
+            self._client.events.append("read")
+        return [_Snapshot(d) for d in list(self._client.data[self.name].values())]
 
 
 class _Transaction:

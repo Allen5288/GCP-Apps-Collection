@@ -224,6 +224,8 @@ def validate_reservation(body, now: datetime) -> dict:
     ends_at = parse_instant(body.get("ends_at"), "ends_at")
     if ends_at <= starts_at:
         raise ValidationError("ends_at must be after starts_at")
+    if starts_at < now:
+        raise ValidationError("starts_at must not be in the past")
     if ends_at <= now:
         raise ValidationError("ends_at must be in the future")
     if starts_at > now + timedelta(days=MAX_RESERVATION_LEAD_DAYS):
@@ -267,9 +269,9 @@ def windows_overlap(a_start, a_end, b_start, b_end) -> bool:
     return True
 
 
-def reservation_conflict(tool_id, starts_at, ends_at, hires, reservations,
+def reservation_conflicts(tool_id, starts_at, ends_at, hires, reservations,
                          now, ignore_reservation_id=None):
-    """First record blocking [starts_at, ends_at) for a tool, or None.
+    """Every record blocking [starts_at, ends_at) for a tool (maybe empty).
 
     Consistency with day-1 derived availability: an unreturned hire
     occupies [checked_out_at, due_at) -- so a reservation starting
@@ -282,6 +284,7 @@ def reservation_conflict(tool_id, starts_at, ends_at, hires, reservations,
     silently cancel the booking.) Returned hires and cancelled/fulfilled
     reservations block nothing.
     """
+    found = []
     for hire in hires:
         if hire["tool_id"] != tool_id or hire.get("returned_at"):
             continue
@@ -291,7 +294,7 @@ def reservation_conflict(tool_id, starts_at, ends_at, hires, reservations,
         # hire blocks up to its due instant and no further.
         hire_end = None if due < now else due
         if windows_overlap(starts_at, ends_at, hire_start, hire_end):
-            return {"kind": "hire", "id": hire["id"]}
+            found.append({"kind": "hire", "id": hire["id"]})
     for res in reservations:
         if res["tool_id"] != tool_id or res.get("cancelled_at"):
             continue
@@ -301,9 +304,15 @@ def reservation_conflict(tool_id, starts_at, ends_at, hires, reservations,
                 starts_at, ends_at,
                 parse_instant(res["starts_at"], "starts_at"),
                 parse_instant(res["ends_at"], "ends_at")):
-            return {"kind": "reservation", "id": res["id"],
-                    "member_name": res["member_name"]}
-    return None
+            found.append({"kind": "reservation", "id": res["id"],
+                          "member_name": res["member_name"]})
+    return found
+
+
+def reservation_conflict(*args, **kwargs):
+    """First blocking record, or None (see reservation_conflicts)."""
+    found = reservation_conflicts(*args, **kwargs)
+    return found[0] if found else None
 
 
 def reservation_view(reservation: dict, now: datetime) -> dict:

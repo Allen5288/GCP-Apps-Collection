@@ -43,13 +43,13 @@ def test_list_queue_in_order_and_validates_query():
     join(store, "b@example.com", now=NOW + timedelta(hours=1))
     join(store, "a@example.com")
     status, payload = handle_request(
-        "GET", "/waitlist?service=physio&preferred_date=2026-12-20", None, store)
+        "GET", "/waitlist?service=physio&preferred_date=2026-12-20", None, store, now=NOW)
     assert status == 200 and payload["count"] == 2
     assert [e["position"] for e in payload["waiting"]] == [1, 2]
     assert payload["waiting"][0]["email"] == "a@example.com"
-    assert handle_request("GET", "/waitlist", None, store)[0] == 400
+    assert handle_request("GET", "/waitlist", None, store, now=NOW)[0] == 400
     assert handle_request(
-        "GET", "/waitlist?service=physio", None, store)[0] == 400
+        "GET", "/waitlist?service=physio", None, store, now=NOW)[0] == 400
 
 
 def test_cancel_moves_everyone_up_and_is_idempotent():
@@ -62,19 +62,19 @@ def test_cancel_moves_everyone_up_and_is_idempotent():
     assert status == 200 and cancelled["status"] == "cancelled"
     assert cancelled["position"] is None
     _, payload = handle_request(
-        "GET", "/waitlist?service=physio&preferred_date=2026-12-20", None, store)
+        "GET", "/waitlist?service=physio&preferred_date=2026-12-20", None, store, now=NOW)
     assert payload["waiting"][0]["email"] == "b@example.com"
     assert payload["waiting"][0]["position"] == 1
     # Cancelling again is a no-op, unknown id is a 404.
-    assert handle_request("DELETE", f"/waitlist/{first['id']}", None, store)[0] == 200
-    assert handle_request("DELETE", "/waitlist/wl-nope", None, store)[0] == 404
+    assert handle_request("DELETE", f"/waitlist/{first['id']}", None, store, now=NOW)[0] == 200
+    assert handle_request("DELETE", "/waitlist/wl-nope", None, store, now=NOW)[0] == 404
 
 
 def test_rejoin_after_cancel_goes_to_the_back():
     store = InMemoryStore()
     _, first = join(store, "a@example.com")
     join(store, "b@example.com", now=NOW + timedelta(hours=1))
-    handle_request("DELETE", f"/waitlist/{first['id']}", None, store)
+    handle_request("DELETE", f"/waitlist/{first['id']}", None, store, now=NOW)
     status, rejoined = join(store, "a@example.com", now=NOW + timedelta(hours=3))
     assert status == 201 and rejoined["position"] == 2
 

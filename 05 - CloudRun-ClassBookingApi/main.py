@@ -151,7 +151,7 @@ class _FirestoreTx:
     def list_all(self, collection: str) -> list[dict]:
         if collection not in self._listed:
             ref = self._store._collections[collection]
-            for snapshot in self._transaction.get(ref):
+            for snapshot in ref.stream(transaction=self._transaction):
                 if snapshot.exists:
                     doc = snapshot.to_dict()
                     self._cache[collection][doc["id"]] = doc
@@ -499,6 +499,10 @@ def default_store(config: Config | None = None):
     return _default_store
 
 
+# Largest request body the local server will read (bytes).
+MAX_BODY = 64 * 1024
+
+
 def serve(port: int | None = None) -> None:  # pragma: no cover - manual run
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -506,20 +510,37 @@ def serve(port: int | None = None) -> None:  # pragma: no cover - manual run
     store = default_store(config)
 
     class Handler(BaseHTTPRequestHandler):
-        def _reply(self, method: str) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length else b""
-            try:
-                body = json.loads(raw) if raw else None
-            except json.JSONDecodeError:
-                body = None
-            status, payload = handle_request(method, self.path, body, store)
-            data = json.dumps(payload).encode()
+        def _send(self, status: int, payload: dict) -> None:
+            data = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(data)
+
+        def _reply(self, method: str) -> None:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0:
+                self._send(400, {"error": "invalid Content-Length"})
+                return
+            if length > MAX_BODY:
+                self._send(413, {"error": f"request body exceeds {MAX_BODY} bytes"})
+                return
+            raw = self.rfile.read(length) if length else b""
+            try:
+                body = json.loads(raw) if raw else None
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._send(400, {"error": "request body must be valid JSON"})
+                return
+            status, payload = handle_request(method, self.path, body, store)
+            self._send(status, payload)
 
         def do_GET(self): self._reply("GET")
         def do_POST(self): self._reply("POST")

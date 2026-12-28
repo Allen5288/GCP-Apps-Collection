@@ -50,6 +50,7 @@ from hire import (
     hire_view,
     parse_instant,
     reservation_conflict,
+    reservation_conflicts,
     reservation_view,
     sorted_hires,
     sorted_reservations,
@@ -143,7 +144,7 @@ class _FirestoreTx:
     def list_all(self, collection: str) -> list[dict]:
         if collection not in self._listed:
             ref = self._store._collections[collection]
-            for snapshot in self._transaction.get(ref):
+            for snapshot in ref.stream(transaction=self._transaction):
                 if snapshot.exists:
                     doc = snapshot.to_dict()
                     self._cache[collection][doc["id"]] = doc
@@ -332,13 +333,18 @@ def handle_request(method: str, path: str, body=None, store=None, now=None):
                 # by this hire so it stops blocking on its own -- the
                 # hire blocks now.
                 reservations = tx.list_all("reservations")
-                conflict = reservation_conflict(
+                conflicts = reservation_conflicts(
                     tool["id"], now, fields["due_at"], [], reservations, now)
                 own = None
-                if conflict:
+                for conflict in conflicts:
                     if conflict["member_name"].lower() != fields["member_name"].lower():
                         return _error(409, "tool is reserved for part of that window")
-                    own = tx.get("reservations", conflict["id"])
+                if conflicts:
+                    # Only the reserver's own (first) booking is consumed;
+                    # any further own overlapping booking keeps blocking.
+                    if len(conflicts) > 1:
+                        return _error(409, "tool is reserved for part of that window")
+                    own = tx.get("reservations", conflicts[0]["id"])
                 tx.put("hires", hire)
                 if own:
                     tx.put("reservations", {
@@ -455,25 +461,46 @@ def handle_request(method: str, path: str, body=None, store=None, now=None):
         return _error(400, str(exc))
 
 
+# Largest request body the local server will read (bytes).
+MAX_BODY = 64 * 1024
+
+
 def serve() -> None:  # pragma: no cover - local poking only
     store = default_store()
     port = int(os.environ.get("PORT", "8080"))
 
     class Handler(BaseHTTPRequestHandler):
-        def _reply(self, method: str) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length else b""
-            try:
-                body = json.loads(raw) if raw else None
-            except json.JSONDecodeError:
-                body = None
-            status, payload = handle_request(method, self.path, body, store)
+        def _send(self, status: int, payload: dict) -> None:
             data = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(data)
+
+        def _reply(self, method: str) -> None:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0:
+                self._send(400, {"error": "invalid Content-Length"})
+                return
+            if length > MAX_BODY:
+                self._send(413, {"error": f"request body exceeds {MAX_BODY} bytes"})
+                return
+            raw = self.rfile.read(length) if length else b""
+            try:
+                body = json.loads(raw) if raw else None
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._send(400, {"error": "request body must be valid JSON"})
+                return
+            status, payload = handle_request(method, self.path, body, store)
+            self._send(status, payload)
 
         def do_GET(self) -> None:
             self._reply("GET")
