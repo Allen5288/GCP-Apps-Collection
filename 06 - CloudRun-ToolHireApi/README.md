@@ -10,18 +10,23 @@ on every read. Day 2 adds reservations: book a tool ahead for a
 date range, with overlap checks against active hires and existing
 reservations. Day 3 makes checkout, return and reservation
 transactional, so the same tool cannot go to two members at once
-when two desks act at the same instant.
+when two desks act at the same instant. Day 4 adds the deploy
+wiring — Dockerfile, `deploy.sh` and fail-fast env config — so
+the service could go to Cloud Run in Sydney, scale-to-zero and
+private by default. It has not: nothing is deployed.
 
-## Status: in progress, 3/5
+## Status: in progress, 4/5
 
 Nothing is deployed. No image has been built, no Cloud Run service
-exists, and no Firestore collection has been created. The code runs
-locally against an in-memory store and is tested that way (45
-tests, including threaded races and a fake-Firestore retry); the
-Firestore store is code-only, with the client imported lazily so
-tests need no GCP libraries or credentials.
+exists, and no Firestore collection has been created; `deploy.sh`
+has only ever run in `--dry-run`, which prints the gcloud commands
+and executes none. The code runs locally against an in-memory
+store and is tested that way (81 tests, including threaded races,
+a fake-Firestore retry, config validation and dry-run deploy
+assertions); the Firestore store is code-only, with the client
+imported lazily so tests need no GCP libraries or credentials.
 
-## Files (days 1-3)
+## Files (days 1-4)
 
 - `hire.py` — pure rules, no GCP imports: tool/hire/reservation
   validation, deterministic ids, half-open window overlap, and
@@ -41,16 +46,34 @@ tests need no GCP libraries or credentials.
   mutating request inside `store.transact(...)`: locally a lock
   plus rollback, in Firestore a real transaction with buffered
   writes (all reads before all writes) anchored on the
-  `hire_version` bump.
+  `hire_version` bump. Day 4 chooses the store from validated
+  config (`default_store(config)`), cached process-wide.
+- `config.py` — day-4 fail-fast env validation, pure and
+  GCP-free: `PORT`, `TOOLHIRE_USE_LOCAL` (only `1`/`true` or
+  `0`/`false`/unset — a typo like `yes` stops startup naming the
+  variable), `TOOLHIRE_COLLECTION_PREFIX` (default `toolhire_`,
+  also when empty, never the bare generic names) and
+  `GCP_PROJECT` (optional, validated when set). This removes the
+  days 1-3 silent fall-back where a missing `GCP_PROJECT` quietly
+  meant the in-memory store.
+- `Dockerfile` / `.dockerignore` — slim `python:3.12-slim`,
+  dependencies layer first, only `config.py`, `main.py` and
+  `hire.py` copied (tests stay out), non-root `appuser`, listens
+  on `$PORT`. Not built yet.
+- `deploy.sh` — day-4 deploy wiring, NOT RUN against a real
+  project (see Deploy below).
 - `requirements.txt` — one pinned dependency
   (`google-cloud-firestore==2.19.0`, same as the earlier cases),
   imported lazily.
 - `tests/` — pure-rule tests and API tests through
-  `handle_request`, plus day-3 transaction tests (threaded
+  `handle_request`, day-3 transaction tests (threaded
   checkout/reservation races, return-vs-checkout race, version
-  bump bookkeeping, rollback, fake-Firestore retry): 45 in total.
+  bump bookkeeping, rollback, fake-Firestore retry), and day-4
+  config + deploy tests (every config branch; `deploy.sh
+  --dry-run` output asserted, including a trap `gcloud` proving
+  dry-run executes nothing): 81 in total.
 
-## API (days 1-3)
+## API (days 1-4, unchanged on day 4)
 
 - `GET /health` — `{"status": "ok", "service": "tool-hire-api"}`
 - `POST /tools` — `{name, category, daily_rate_cents?,
@@ -112,17 +135,49 @@ bump the version, so they add no contention.
 ## Run locally
 
 ```bash
-python3 main.py            # serves on $PORT (default 8080), in-memory store
+TOOLHIRE_USE_LOCAL=1 python3 main.py   # $PORT (default 8080), in-memory
 python3 -m pytest tests/ -q
 ```
 
-With `GCP_PROJECT` set (and `TOOLHIRE_USE_LOCAL` unset) the
-Firestore store is selected, collections prefixed `toolhire_`
-(override with `TOOLHIRE_COLLECTION_PREFIX`). That path is
-untested against a real project; day 4 replaces the silent
-fallback with fail-fast config validation before anything deploys.
+Local runs now say so explicitly: without `TOOLHIRE_USE_LOCAL=1`
+the Firestore store is selected (collections prefixed `toolhire_`,
+override with `TOOLHIRE_COLLECTION_PREFIX`; `GCP_PROJECT` names
+the project or the client library discovers it). A mistyped value
+for any of these stops startup with a named `config error:` and
+exit 1, instead of silently serving from the wrong store. The
+Firestore path is still untested against a real project.
 
-## Honest limits (day 3)
+## Deploy (day 4 wiring — NOT RUN)
+
+```bash
+PROJECT_ID=my-gcp-project bash deploy.sh --dry-run   # prints, runs nothing
+PROJECT_ID=my-gcp-project bash deploy.sh             # the real thing
+```
+
+`deploy.sh` builds the Dockerfile via Cloud Build (`--source .`)
+and deploys `tool-hire-api` to Cloud Run in Sydney
+(`australia-southeast1`): `--min-instances 0` scale-to-zero,
+`--max-instances 5`, 256Mi / 1 CPU, concurrency 10, 30s timeout,
+env `GCP_PROJECT` + `TOOLHIRE_COLLECTION_PREFIX=toolhire_`, and
+`TOOLHIRE_USE_LOCAL` deliberately never set, so a deployed
+service cannot quietly run in-memory. It creates the runtime
+service account `tool-hire-api-runner` if missing and grants it
+exactly one role, `roles/datastore.user` — Firestore document
+read/write, nothing broader (Firestore has no per-collection IAM,
+so that is the narrowest predefined fit). The service is private
+by default (`--no-allow-unauthenticated`): the API has no
+app-level auth and hire/reservation listings carry member names
+and contacts, so only identities granted `roles/run.invoker` can
+call it; `ALLOW_UNAUTHENTICATED=1` flips that for a demo, with a
+warning. Bad config (missing/invalid `PROJECT_ID`, region,
+prefix, instance counts) fails before any command is printed or
+run. The script does not enable APIs or create the Firestore
+database — enable Cloud Run, Cloud Build, Artifact Registry and
+Firestore first, with Firestore in Native mode in the same
+region; a non-dry-run preflights those APIs and names any that
+are missing. No real project id or secret is baked in.
+
+## Honest limits (day 4)
 
 - The transaction serialises changes per tool on its document:
   right at library volume, but a single very popular tool would
@@ -130,8 +185,14 @@ fallback with fail-fast config validation before anything deploys.
   Firestore path is proven only against a fake client that mimics
   the retry contract, not a real project.
 - No authentication: anyone who can reach the service can hire and
-  return tools. App-level auth (or keeping the service private)
-  comes before a real library, as with the earlier cases.
+  return tools, and listings carry member names/contacts. Day 4
+  keeps the deployed service private by default, but app-level
+  auth comes before a real library, as with the earlier cases.
+- The deploy wiring is unproven end to end: the image has not
+  been built, `deploy.sh` has only run in `--dry-run` (asserted
+  by tests), and no Cloud Run service or Firestore collection
+  exists. First real deploy may still surface project-side issues
+  (APIs, quotas, Firestore location) the dry run cannot.
 - Listing streams the whole `hires` (and now `reservations`)
   collection to derive status, so reads follow retained history —
   the cost shape day 5 models.
@@ -149,12 +210,13 @@ fallback with fail-fast config validation before anything deploys.
 - Day 2 (done, PR #34): reservations — book a tool ahead for a date
   range, with overlap checks against active hires and existing
   reservations.
-- Day 3 (this commit): transactional checkout/return/reservation
+- Day 3 (done, PR #35): transactional checkout/return/reservation
   so the same tool cannot go to two members at once (version bump
   on the tool document, the pattern from the class booking case).
-- Day 4: deploy wiring — Dockerfile, `deploy.sh` (Sydney,
-  scale-to-zero, private by default, least-privilege runtime
-  account, `--dry-run`), fail-fast env config. NOT RUN.
+- Day 4 (this commit): deploy wiring — Dockerfile, `deploy.sh`
+  (Sydney, scale-to-zero, private by default, least-privilege
+  runtime account, `--dry-run`), fail-fast env config. NOT RUN
+  against a real project; dry-run only.
 - Day 5: cost notes with a tested estimator at library volume,
   failure modes, case finished.
 
@@ -198,3 +260,22 @@ only a contention anchor and is stripped from API payloads.
 45 tests pass locally (38 existing + 7 new: threaded races, a
 return-vs-checkout race, version bookkeeping, rollback and a
 fake-Firestore retry); nothing deployed.
+
+## 2026-12-29 — day 4: deploy wiring
+
+The service can now be deployed, on paper: a slim Dockerfile
+(non-root, tests excluded, `$PORT`-aware), a `deploy.sh` that
+deploys to Cloud Run in Sydney scale-to-zero and private by
+default with a runtime account holding only
+`roles/datastore.user`, and `config.py` validating every env var
+at startup. The important change is the failure mode: days 1-3
+silently fell back to the in-memory store when `GCP_PROJECT` was
+missing, which on Cloud Run would mean hires vanishing on
+scale-to-zero while `/health` stayed green; now local mode must
+be asked for explicitly (`TOOLHIRE_USE_LOCAL=1`), a typo stops
+the container naming the variable, and `deploy.sh` never sets
+that variable at all. 81 tests pass locally (45 existing + 36
+new config/deploy tests, including a trap `gcloud` proving
+`--dry-run` executes nothing); `bash -n deploy.sh` passes and a
+local `TOOLHIRE_USE_LOCAL=1` run answers `/health`. Nothing is
+deployed and no image has been built.
