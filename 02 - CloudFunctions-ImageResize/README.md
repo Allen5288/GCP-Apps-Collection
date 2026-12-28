@@ -164,7 +164,7 @@ delete objects, or read the whole project.
 
 | Identity | Roles | Why |
 | --- | --- | --- |
-| `resize-image-runner` runtime service account | Storage Object Viewer (`roles/storage.objectViewer`) on the bucket; Storage Object Creator (`roles/storage.objectCreator`) on the bucket, conditioned to `thumbs/` or `quarantine/` prefixes | Read the source upload; write thumbnails and quarantine reports. Nothing else — no delete, no bucket admin. |
+| `resize-image-runner` runtime service account | Storage Object Viewer (`roles/storage.objectViewer`) on the bucket; Storage Object User (`roles/storage.objectUser`) on the bucket, conditioned to `thumbs/` or `quarantine/` prefixes | Read the source upload; write thumbnails and quarantine reports. Object User (not Creator) so a retried event can overwrite its own thumbnail; the condition confines write/delete to those prefixes, and there is no bucket admin. |
 | Eventarc trigger service account (Compute Engine default SA) | Cloud Run Invoker (`roles/run.invoker`) on the function | Lets the trigger invoke the function. gcloud normally grants this when the trigger is created; the script states it explicitly so the deploy does not depend on that side effect. |
 | Whoever runs `deploy.sh` | Cloud Functions Developer (`roles/cloudfunctions.developer`), Service Account User (`roles/iam.serviceAccountUser`) on the runtime account | Deploy the function and attach the runtime account — but not run as it, and not grant roles. Granted by an admin, not by this script. |
 
@@ -177,7 +177,7 @@ Eventarc would retry a file that can never succeed — the exact
 loop commit 3 was built to avoid. So the create grant carries
 an IAM condition allowing both prefixes (`thumbs/` or
 `quarantine/`) and nothing else. The condition is the boundary
-that makes "Object Creator" least-privilege here: without it
+that makes "Object User" least-privilege here: without it
 the function could write anywhere in the bucket, including
 over the originals.
 
@@ -482,7 +482,7 @@ next day's work begins.
   tests).
 - Commit 4 (done 2026-12-09): `deploy.sh` + IAM least-privilege
   (runtime service account: Storage Object Viewer on the bucket
-  + Object Creator conditioned to `thumbs/`/`quarantine/` only;
+  + Object User conditioned to `thumbs/`/`quarantine/` only;
   trigger SA gets Run Invoker; deployer needs Functions
   Developer + Service Account User) + `--retry` so transient
   failures redeliver; 10 new deploy tests (dry-run assertions,

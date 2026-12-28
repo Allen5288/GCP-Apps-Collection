@@ -94,3 +94,19 @@ resource "google_pubsub_subscription_iam_member" "main_sub_subscriber" {
   role         = "roles/pubsub.subscriber"
   member       = local.pubsub_service_agent
 }
+
+# Pub/Sub mints the OIDC token for push delivery by impersonating the
+# invoker SA, so the service agent needs Token Creator on that SA only.
+resource "google_service_account_iam_member" "pubsub_token_creator" {
+  service_account_id = google_service_account.pubsub_invoker.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = local.pubsub_service_agent
+}
+
+# Pub/Sub must be able to ack messages it forwards to the DLQ.
+resource "google_pubsub_subscription_iam_member" "dlq_sub_subscriber" {
+  project      = var.project_id
+  subscription = google_pubsub_subscription.order_events_dlq_pull.name
+  role         = "roles/pubsub.subscriber"
+  member       = local.pubsub_service_agent
+}

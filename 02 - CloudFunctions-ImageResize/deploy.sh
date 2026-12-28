@@ -126,7 +126,7 @@ fi
 # writes objects under two prefixes: thumbs/ (the thumbnails) and
 # quarantine/ (the poison-file copy + JSON report, commit 3). So:
 #   Storage Object Viewer on the whole bucket (read the source),
-#   Storage Object Creator on the bucket, conditioned to those
+#   Storage Object User on the bucket, conditioned to those
 #   two prefixes — and nothing else. No delete, no bucket admin,
 #   no Owner/Editor anywhere near this function.
 # The thumbs/-only grant the commit-4 plan first sketched would
@@ -156,19 +156,8 @@ run gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
 CONDITION_EXPR="resource.name.startsWith(\"projects/_/buckets/$BUCKET/objects/thumbs/\") || resource.name.startsWith(\"projects/_/buckets/$BUCKET/objects/quarantine/\")"
 run gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
   --member="serviceAccount:$SA_EMAIL" \
-  --role="roles/storage.objectCreator" \
+  --role="roles/storage.objectUser" \
   --condition="title=image-resize-writes,description=Thumbnails and quarantine reports only,expression=$CONDITION_EXPR"
-
-# Let the Eventarc trigger invoke the function. gcloud normally
-# grants this when the trigger is created; the binding is
-# idempotent, so stating it here makes the deploy deterministic
-# instead of depending on that side effect.
-run gcloud functions add-invoker-policy-binding "$FUNCTION_NAME" \
-  --gen2 \
-  --project "$PROJECT_ID" \
-  --region "$REGION" \
-  --member="serviceAccount:$TRIGGER_SA" \
-  --role="roles/run.invoker"
 
 # --- Deploy: --retry makes commit 3's raised transient failures
 # redeliver instead of dropping a good file. ---
@@ -190,6 +179,18 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "# dry run: no gcloud command was executed."
   exit 0
 fi
+
+# Let the Eventarc trigger invoke the function (after the deploy:
+# the function must exist before it can take a policy binding). gcloud normally
+# grants this when the trigger is created; the binding is
+# idempotent, so stating it here makes the deploy deterministic
+# instead of depending on that side effect.
+run gcloud functions add-invoker-policy-binding "$FUNCTION_NAME" \
+  --gen2 \
+  --project "$PROJECT_ID" \
+  --region "$REGION" \
+  --member="serviceAccount:$TRIGGER_SA" \
+  --role="roles/run.invoker"
 
 # Verify the deploy landed: the function must exist and be ACTIVE.
 # This proves the deploy, not the retry — retry behaviour is only

@@ -373,10 +373,10 @@ def test_gcs_storage_uses_injected_client():
             self.data = None
             self.content_type = None
 
-        def download_as_bytes(self):
+        def download_as_bytes(self, timeout=None):
             return self.data
 
-        def upload_from_string(self, data, content_type=None):
+        def upload_from_string(self, data, content_type=None, timeout=None):
             self.data = data
             self.content_type = content_type
 

@@ -208,13 +208,33 @@ class FirestoreStore(BookingStore):
     def list_upcoming(self, now):
         from datetime import timedelta
 
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        now = now.astimezone(timezone.utc)
         end = now + timedelta(hours=24)
+        # ``start_time`` is stored as an ISO *string*, and strings only
+        # sort chronologically when every value has the same zone
+        # suffix ("Z" vs "+00:00" vs "+10:00" do not). So the range
+        # query is deliberately widened by a day each side (more than
+        # any UTC offset) as a coarse prefilter, and the exact window
+        # is applied below on parsed instants.
+        low = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
+        high = (end + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
         query = (
             self._db.collection(BOOKINGS_COLLECTION)
-            .where("start_time", ">", now.isoformat())
-            .where("start_time", "<=", end.isoformat())
+            .where("start_time", ">", low)
+            .where("start_time", "<=", high)
         )
-        return [doc.to_dict() | {"id": doc.id} for doc in query.stream()]
+        upcoming = []
+        for doc in query.stream():
+            booking = doc.to_dict() | {"id": doc.id}
+            try:
+                start = reminders.parse_time(booking.get("start_time"))
+            except (ValueError, TypeError):
+                continue
+            if now < start <= end:
+                upcoming.append(booking)
+        return upcoming
 
     def reminder_exists(self, key):
         return (

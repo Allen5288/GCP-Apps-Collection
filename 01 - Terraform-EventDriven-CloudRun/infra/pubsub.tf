@@ -22,6 +22,17 @@ resource "google_pubsub_topic" "order_events_dlq" {
   depends_on = [google_project_service.enabled]
 }
 
+# Without a subscription a dead-letter topic drops everything it
+# receives; this pull subscription retains failed events for 7 days.
+resource "google_pubsub_subscription" "order_events_dlq_pull" {
+  project = var.project_id
+  name    = "order-events-dlq-pull-${var.environment}"
+  topic   = google_pubsub_topic.order_events_dlq.id
+
+  ack_deadline_seconds       = 30
+  message_retention_duration = "604800s"
+}
+
 resource "google_pubsub_subscription" "order_events_push" {
   project = var.project_id
   name    = "order-events-worker-push-${var.environment}"
