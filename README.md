@@ -90,7 +90,7 @@ does for a real user and what it honestly costs.
   Nothing is deployed yet; the deploy script has only run in
   `--dry-run`, and app-level auth plus per-class queries come
   before a real studio.
-- `06 - CloudRun-ToolHireApi` — **in progress, 4/5.**
+- `06 - CloudRun-ToolHireApi` — **finished, 5/5.**
   Hire desk for a community tool library on Cloud Run +
   Firestore: catalogue, checkout and return, with availability,
   overdue and late fee all derived from the hire records on
@@ -107,9 +107,17 @@ does for a real user and what it honestly costs.
   fall-back), and `deploy.sh` for Cloud Run in Sydney
   (scale-to-zero, capped instances, private by default,
   runtime account with `roles/datastore.user` only, prefixed
-  `toolhire_` collections), 81 tests. Cost notes follow on
-  day 5. Nothing is deployed yet; the deploy script has only
-  run in `--dry-run`.
+  `toolhire_` collections). Day 5 closes with a tested cost
+  estimator and failure modes, 92 tests: Firestore reads bind
+  first — whole-collection streams put one library at
+  $0.0510/month under the stated assumptions (111% of the
+  assumed daily read quota, while writes and scale-to-zero
+  Cloud Run stay under 1% of theirs), the same library five
+  months later at $3.7284/month on retained history alone, so
+  per-tool queries and archiving come before multi-branch use.
+  Nothing is deployed yet; the deploy script has only run in
+  `--dry-run`, and app-level auth, member accounts and a
+  backup/retention policy come before a real library.
 
 ## How the cases are built
 
