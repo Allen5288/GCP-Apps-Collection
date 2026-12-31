@@ -1,14 +1,22 @@
-"""Community food pantry stock desk -- Cloud Run entry point (day 1).
+"""Community food pantry stock desk -- Cloud Run entry point (day 2).
 
-Day 1 of 5, new case after ToolHireApi finished: donation lots in,
-FEFO allocation to hampers out, remaining quantity and expiry
-status derived from the records on every read (see pantry.py).
-Nothing is deployed: no image built, no Cloud Run service, no
-Firestore collection. The transport is stdlib-only, like the
-earlier cases in this collection: ``handle_request`` is the whole
-API surface (method, path, JSON body in; status, JSON-able dict
-out), so tests exercise it with no server, no credentials and no
-network. Running this file directly serves it with ``http.server``.
+Day 2 of 5: a hamper is now a basket of items, planned
+all-or-nothing across the whole basket; expiry is judged on the
+pantry's local date (``PANTRY_TIMEZONE``, default
+``Australia/Sydney``) instead of the UTC date; an allocation can
+be collected when the hamper is handed over, after which it can
+no longer be cancelled and its stock never returns; and an
+expired lot can be written off so waste leaves the expired view
+deliberately, with the quantity still reported. Day 1 built the
+core underneath: donation lots in, FEFO allocation out, remaining
+quantity and expiry status derived from the records on every read
+(see pantry.py). Nothing is deployed: no image built, no Cloud
+Run service, no Firestore collection. The transport is
+stdlib-only, like the earlier cases in this collection:
+``handle_request`` is the whole API surface (method, path, JSON
+body in; status, JSON-able dict out), so tests exercise it with
+no server, no credentials and no network. Running this file
+directly serves it with ``http.server``.
 
 Storage is a seam over two collections, ``lots`` and
 ``allocations``: ``InMemoryStore`` for tests/local runs,
@@ -21,7 +29,10 @@ Local mode must be asked for explicitly
 (``PANTRY_USE_LOCAL=1 python3 main.py``): the tool hire case spent
 its day 4 removing a silent in-memory fall-back when an env var
 was missing, so this case does not reintroduce one. Day 4 will
-add the full fail-fast config validation and deploy wiring.
+add the full fail-fast config validation and deploy wiring; the
+timezone is already validated the same way, because a mistyped
+timezone silently judging expiry on the wrong date is exactly
+the failure day 2 exists to remove.
 """
 
 from __future__ import annotations
@@ -35,22 +46,30 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from pantry import (
+    DEFAULT_TIMEZONE,
     ValidationError,
+    allocation_matches,
     allocation_view,
     build_allocation,
     build_lot,
+    local_today,
     lot_matches,
     lot_view,
-    plan_allocation,
+    parse_timezone,
+    plan_basket,
     sorted_allocations,
     sorted_lots,
     stock_summary,
     validate_allocation,
     validate_lot,
+    validate_write_off,
 )
 
 COLLECTIONS = ("lots", "allocations")
 DEFAULT_PREFIX = "pantry_"
+LOT_STATUSES = ("available", "expiring_soon", "expired", "depleted",
+                "written_off")
+ALLOCATION_STATUSES = ("active", "collected", "cancelled")
 
 
 class InMemoryStore:
@@ -152,6 +171,23 @@ def default_store():
     return _default_store
 
 
+def pantry_timezone() -> str:
+    """The pantry's IANA timezone name, validated, never guessed.
+
+    ``PANTRY_TIMEZONE`` defaults to ``Australia/Sydney``. A value
+    that is not a real IANA name raises naming the variable, so a
+    typo stops startup instead of judging expiry on a wrong date.
+    """
+    name = os.environ.get("PANTRY_TIMEZONE", "").strip() or DEFAULT_TIMEZONE
+    try:
+        parse_timezone(name)
+    except ValidationError:
+        raise ValueError(
+            "PANTRY_TIMEZONE must be a valid IANA timezone name, "
+            f"got {name!r}") from None
+    return name
+
+
 def _error(status: int, message: str) -> tuple[int, dict]:
     return status, {"error": message}
 
@@ -160,14 +196,16 @@ def handle_request(method: str, path: str, body=None, store=None, now=None):
     """The whole API surface. Returns (status, JSON-able dict)."""
     store = store if store is not None else default_store()
     now = now or datetime.now(timezone.utc)
-    today = now.date()
+    tz_name = pantry_timezone()
+    today = local_today(now, tz_name)
     parsed = urlparse(path)
     parts = [p for p in parsed.path.split("/") if p]
     query = parse_qs(parsed.query)
 
     try:
         if method == "GET" and parts == ["health"]:
-            return 200, {"status": "ok", "service": "pantry-stock-api"}
+            return 200, {"status": "ok", "service": "pantry-stock-api",
+                         "timezone": tz_name, "local_date": today.isoformat()}
 
         if method == "POST" and parts == ["lots"]:
             fields = validate_lot(body, today)
@@ -189,11 +227,10 @@ def handle_request(method: str, path: str, body=None, store=None, now=None):
             if item:
                 lots = [lot for lot in lots if lot["item"].lower() == item.lower()]
             status = query.get("status", [None])[0]
-            if status in ("available", "expiring_soon", "expired", "depleted"):
+            if status in LOT_STATUSES:
                 lots = [lot for lot in lots if lot["status"] == status]
             elif status is not None:
-                return _error(400, "status must be available, expiring_soon, "
-                                   "expired or depleted")
+                return _error(400, "status must be " + ", ".join(LOT_STATUSES))
             return 200, {"lots": lots}
 
         if method == "GET" and len(parts) == 2 and parts[0] == "lots":
@@ -201,6 +238,25 @@ def handle_request(method: str, path: str, body=None, store=None, now=None):
             if not lot:
                 return _error(404, "lot not found")
             return 200, lot_view(lot, store.list_all("allocations"), today)
+
+        if (method == "POST" and len(parts) == 3
+                and parts[0] == "lots" and parts[2] == "write-off"):
+            fields = validate_write_off(body)
+            lot = store.get("lots", parts[1])
+            if not lot:
+                return _error(404, "lot not found")
+            allocations = store.list_all("allocations")
+            view = lot_view(lot, allocations, today)
+            if lot.get("written_off_at"):
+                return 200, view  # idempotent: already written off
+            if view["remaining_quantity"] <= 0:
+                return _error(409, "lot has no remaining stock to write off")
+            if not view["expired"]:
+                return _error(409, "only expired lots can be written off")
+            lot = {**lot, "written_off_at": now.isoformat(),
+                   "write_off_reason": fields["reason"]}
+            store.put("lots", lot)
+            return 200, lot_view(lot, allocations, today)
 
         if method == "GET" and parts == ["stock"]:
             return 200, {"stock": stock_summary(
@@ -215,23 +271,26 @@ def handle_request(method: str, path: str, body=None, store=None, now=None):
                     # through and plan a fresh allocation under the
                     # same deterministic id.
                     pass
-                elif (existing["item"].lower() != fields["item"].lower()
-                        or existing["unit"].lower() != fields["unit"].lower()
-                        or existing["quantity"] != fields["quantity"]
-                        or existing["recipient_name"] != fields["recipient_name"]):
+                elif not allocation_matches(existing, fields):
                     return _error(
                         409, "reference already used for a different allocation")
                 else:
+                    # Active or already collected: a retry returns
+                    # the existing hamper, never a second one.
                     return 200, allocation_view(existing)
-            lines, usable = plan_allocation(
+            lines, shortages = plan_basket(
                 fields, store.list_all("lots"),
                 store.list_all("allocations"), today)
-            if not lines:
-                return 409, {
+            if shortages:
+                payload = {
                     "error": "not enough usable stock",
-                    "requested_quantity": fields["quantity"],
-                    "usable_quantity": usable,
+                    "shortages": shortages,
                 }
+                if len(fields["items"]) == 1:
+                    # Day-1 shape for single-item callers.
+                    payload["requested_quantity"] = shortages[0]["requested_quantity"]
+                    payload["usable_quantity"] = shortages[0]["usable_quantity"]
+                return 409, payload
             allocation = build_allocation(fields, lines, now)
             store.put("allocations", allocation)
             return 201, allocation_view(allocation)
@@ -240,10 +299,11 @@ def handle_request(method: str, path: str, body=None, store=None, now=None):
             views = [allocation_view(a)
                      for a in sorted_allocations(store.list_all("allocations"))]
             status = query.get("status", [None])[0]
-            if status in ("active", "cancelled"):
+            if status in ALLOCATION_STATUSES:
                 views = [v for v in views if v["status"] == status]
             elif status is not None:
-                return _error(400, "status must be active or cancelled")
+                return _error(400, "status must be " +
+                              ", ".join(ALLOCATION_STATUSES))
             return 200, {"allocations": views}
 
         if method == "GET" and len(parts) == 2 and parts[0] == "allocations":
@@ -257,12 +317,31 @@ def handle_request(method: str, path: str, body=None, store=None, now=None):
             allocation = store.get("allocations", parts[1])
             if not allocation:
                 return _error(404, "allocation not found")
+            if allocation.get("collected_at"):
+                return _error(
+                    409, "collected allocation cannot be cancelled")
             if allocation.get("cancelled_at"):
                 return 200, allocation_view(allocation)  # idempotent
             allocation = {**allocation, "cancelled_at": now.isoformat()}
             store.put("allocations", allocation)
             # No stock to put back by hand: remaining is derived
-            # from active lines, so cancelling frees it at once.
+            # from non-cancelled lines, so cancelling frees it.
+            return 200, allocation_view(allocation)
+
+        if (method == "POST" and len(parts) == 3
+                and parts[0] == "allocations" and parts[2] == "collect"):
+            allocation = store.get("allocations", parts[1])
+            if not allocation:
+                return _error(404, "allocation not found")
+            if allocation.get("cancelled_at"):
+                return _error(
+                    409, "cancelled allocation cannot be collected")
+            if allocation.get("collected_at"):
+                return 200, allocation_view(allocation)  # idempotent
+            allocation = {**allocation, "collected_at": now.isoformat()}
+            store.put("allocations", allocation)
+            # The food has left the shelf: collected lines keep
+            # counting against their lots, so nothing returns.
             return 200, allocation_view(allocation)
 
         return _error(404, "not found")
@@ -275,6 +354,7 @@ MAX_BODY = 64 * 1024
 
 
 def serve(port: int | None = None) -> None:  # pragma: no cover - manual run
+    pantry_timezone()  # fail fast on a mistyped timezone, before listening
     store = default_store()  # explicit store choice, before listening
     port = port or int(os.environ.get("PORT", "8080"))
 
