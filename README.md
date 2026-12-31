@@ -119,7 +119,7 @@ does for a real user and what it honestly costs.
   `--dry-run`, and app-level auth, member accounts and a
   backup/retention policy come before a real library.
 
-- `07 - CloudRun-PantryStockApi` — **day 1 of 5.**
+- `07 - CloudRun-PantryStockApi` — **day 2 of 5.**
   Stock desk for a community food pantry on Cloud Run +
   Firestore: donations arrive as lots with expiry dates,
   volunteers allocate food to hampers first-expiry-first-out,
@@ -129,9 +129,9 @@ does for a real user and what it honestly costs.
   recorded but never allocated, allocation is all-or-nothing
   with the usable quantity named on a 409, and delivery-note /
   hamper-ticket references make retries safe without merging
-  two real deliveries of identical goods. Nothing is deployed
-  yet; day 2 adds multi-item hampers and pantry-local expiry
-  dates, day 3 transactional allocation.
+  two real deliveries of identical goods. Day 2 makes a hamper a basket of items planned all-or-nothing across the whole basket (every shortage named in one 409), judges expiry on the pantry's local date (`PANTRY_TIMEZONE`, default `Australia/Sydney`) instead of the UTC date, and closes the loop: collecting a hamper when it is handed over (collected food never returns to the shelf) and writing off expired lots so deliberate disposal stops inflating the expired view. Nothing is deployed
+  yet; day 3 makes allocation transactional.
+  
 
 ## How the cases are built
 
