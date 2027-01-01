@@ -12,17 +12,21 @@ expiry status from the records on every read. Day 2 makes a hamper
 a basket of items, judges expiry on the pantry's local date, and
 closes the loop at both ends: collecting a hamper when it is handed
 over, and writing off expired lots so waste leaves the shelf view
-deliberately.
+deliberately. Day 3 makes allocation transactional, so two desks
+allocating the last tins at the same instant cannot both promise
+them.
 
-## Status: day 2 of 5
+## Status: day 3 of 5
 
 Nothing is deployed. No image has been built, no Cloud Run service
 exists, and no Firestore collection has been created. The code runs
-locally against an in-memory store and is tested that way (36
+locally against an in-memory store and is tested that way (46
 tests); the Firestore store is code-only, with the client imported
-lazily so tests need no GCP libraries or credentials.
+lazily so tests need no GCP libraries or credentials, and its
+transaction path is tested against a fake client that mimics
+retry-after-concurrent-edit, not against a real project.
 
-## Files (day 2)
+## Files (day 3)
 
 - `pantry.py` — pure rules, no GCP imports: lot/allocation
   validation (including the basket form, with duplicate
@@ -32,10 +36,19 @@ lazily so tests need no GCP libraries or credentials.
   timezone name, and remaining quantity, expiry status and the
   per-item stock summary all derived from the lot and allocation
   records on every read (never stored counters, so the shelf count
-  cannot disagree with what has been promised).
+  cannot disagree with what has been promised). Each lot also
+  carries an internal `stock_version` (day 3), bumped inside the
+  transaction whenever an allocation touching that lot changes;
+  it is stripped from every lot view and never used to compute
+  quantity — it exists only as the contention anchor that makes
+  two racing desks collide on the lot document.
 - `main.py` — stdlib-only HTTP layer, same pattern as the earlier
   cases. `handle_request(method, path, body, store)` is the whole
-  API surface, so tests need no server or credentials. Storage is
+  API surface, so tests need no server or credentials. Every POST
+  runs inside `store.transact(...)`: a lock plus rollback locally,
+  a real Firestore transaction in production, with writes buffered
+  until the handler has decided (Firestore requires reads before
+  writes). Storage is
   a seam over two collections (`lots`, `allocations`, prefixed
   `pantry_` when deployed): `InMemoryStore` for tests/local,
   `FirestoreStore` for the real collections. Local mode must be
@@ -49,12 +62,17 @@ lazily so tests need no GCP libraries or credentials.
 - `tests/` — pure-rule tests (FEFO order, expired lots never
   allocated, usable through the expiry date, derived remaining,
   summary split, basket planning, local-date boundaries, collected
-  and written-off derivation) and API tests through
+  and written-off derivation), API tests through
   `handle_request` (idempotent references, all-or-nothing 409 with
   shortages named, cancel/collect/write-off flows, explicit store
-  and timezone choice, day-1 records reading back): 36 in total.
+  and timezone choice, day-1 records reading back), and day-3
+  transaction tests (real threads racing for the last tins, a
+  basket race, cancel/collect races, version bumps once per
+  touched lot and never on a no-change outcome, day-2 lots without
+  a version, rollback, and a fake Firestore client proving the
+  retry re-decides on fresh data): 46 in total.
 
-## API (day 2)
+## API (day 3)
 
 - `GET /health` — `{"status": "ok", "service": "pantry-stock-api",
   "timezone": ..., "local_date": ...}`, so a volunteer can see
@@ -123,6 +141,16 @@ lazily so tests need no GCP libraries or credentials.
   so collected food is never promised again. A cancelled
   allocation cannot be collected (409).
 
+Every POST above is transactional (day 3): the check, the write
+and a `stock_version` bump on each lot the request touches commit
+together or not at all. Two desks racing for the last tins
+serialise on those lot documents — one hamper is promised, the
+other retries against fresh data and gets the shortage 409 naming
+what is actually usable. Outcomes that change nothing (a retried
+ticket, a shortage, an idempotent cancel/collect/write-off) write
+nothing and bump nothing, so they add no contention. The version
+itself is internal and never appears in a response.
+
 A lot is usable through its expiry date and expired the day
 after, judged on the pantry's local date: `PANTRY_TIMEZONE`
 (default `Australia/Sydney`) names the IANA timezone, and a
@@ -146,15 +174,18 @@ Without `PANTRY_USE_LOCAL=1` the Firestore store is selected
 client library discovers it). The Firestore path is untested
 against a real project.
 
-## Honest limits (day 2)
+## Honest limits (day 3)
 
-- Allocation is not transactional yet: the read-check-write
-  sequence is not atomic, so two desks allocating the last tins
-  at the same instant can both pass the check and over-promise.
-  A basket widens the window a little, since more lots are read
-  before the write. Day 3 closes this, as the class booking and
-  tool hire cases did; deterministic ticket ids already stop a
-  single desk's retry from double-promising.
+- Contention is per lot, on purpose: hampers drawing on one
+  popular lot serialise on that lot document, and a basket
+  touching several lots can be aborted by a change to any of
+  them, then retries and re-decides. That is the right trade at
+  pantry volume (a handful of desks), but it is a real ceiling —
+  a warehouse allocating the same lot hundreds of times a second
+  would need sharded counters or a queue instead. The Firestore
+  transaction path is also only fake-tested: the fake proves the
+  retry logic re-decides on fresh data, it does not prove
+  behaviour against a real project, which nothing here touches.
 - No authentication: anyone who can reach the service can record
   lots, allocate food, collect hampers and write off stock, and
   allocation listings carry recipient names. Day 4 keeps the
@@ -180,19 +211,39 @@ against a real project.
 
 - Day 1 (done): lots, FEFO allocation, derived
   remaining/expiry/stock summary, idempotent references, tests.
-- Day 2 (this commit): multi-item hamper basket (all-or-nothing
+- Day 2 (done): multi-item hamper basket (all-or-nothing
   across items), pantry-local expiry date, collect an allocation,
   write off expired lots so waste leaves the shelf view
   deliberately.
-- Day 3: transactional allocation so two desks cannot promise the
-  same food at once (version bump on each touched lot document,
-  the pattern from the earlier cases).
+- Day 3 (this commit): transactional allocation so two desks
+  cannot promise the same food at once (version bump on each
+  touched lot document, the pattern from the earlier cases).
 - Day 4: deploy wiring — Dockerfile, `deploy.sh` (Sydney,
   scale-to-zero, private by default, least-privilege runtime
   account, `--dry-run`), fail-fast env config. NOT RUN against a
   real project; dry-run only.
 - Day 5: cost notes with a tested estimator at pantry volume,
   failure modes, case finished.
+
+## 2027-01-02 — day 3: transactional allocation
+
+The read-check-write race is closed: every mutating request runs
+inside `store.transact(...)` — a lock with rollback locally, a
+Firestore transaction in production — and an allocation change
+bumps an internal `stock_version` on each lot it touches, once
+per lot, in the same transaction. That bump is the point: a
+query read alone would not notice a rival's brand-new allocation
+document, but both rivals write the same lot documents, so
+Firestore aborts one, it retries on fresh data, and the loser
+gets a clean shortage 409 instead of a double promise. Cancel,
+collect and write-off take the same path, so a cancel racing an
+allocation either frees the food in time or the allocation is
+told the truth; no-change outcomes (retried ticket, shortage,
+idempotent transitions) bump nothing. Remaining quantity is
+still derived, never stored — the version is an anchor, not a
+counter — and day-2 lots without a version read as version 0, so
+no migration is needed. 46 tests, including real-thread races and
+a fake Firestore retry; nothing deployed.
 
 ## 2027-01-01 — day 2: hamper baskets and local expiry
 
