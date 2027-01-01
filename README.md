@@ -119,7 +119,7 @@ does for a real user and what it honestly costs.
   `--dry-run`, and app-level auth, member accounts and a
   backup/retention policy come before a real library.
 
-- `07 - CloudRun-PantryStockApi` — **day 2 of 5.**
+- `07 - CloudRun-PantryStockApi` — **day 3 of 5.**
   Stock desk for a community food pantry on Cloud Run +
   Firestore: donations arrive as lots with expiry dates,
   volunteers allocate food to hampers first-expiry-first-out,
@@ -129,8 +129,8 @@ does for a real user and what it honestly costs.
   recorded but never allocated, allocation is all-or-nothing
   with the usable quantity named on a 409, and delivery-note /
   hamper-ticket references make retries safe without merging
-  two real deliveries of identical goods. Day 2 makes a hamper a basket of items planned all-or-nothing across the whole basket (every shortage named in one 409), judges expiry on the pantry's local date (`PANTRY_TIMEZONE`, default `Australia/Sydney`) instead of the UTC date, and closes the loop: collecting a hamper when it is handed over (collected food never returns to the shelf) and writing off expired lots so deliberate disposal stops inflating the expired view. Nothing is deployed
-  yet; day 3 makes allocation transactional.
+  two real deliveries of identical goods. Day 2 makes a hamper a basket of items planned all-or-nothing across the whole basket (every shortage named in one 409), judges expiry on the pantry's local date (`PANTRY_TIMEZONE`, default `Australia/Sydney`) instead of the UTC date, and closes the loop: collecting a hamper when it is handed over (collected food never returns to the shelf) and writing off expired lots so deliberate disposal stops inflating the expired view. Day 3 makes every mutating request transactional, bumping an internal `stock_version` on each lot an allocation touches so two desks racing for the last tins serialise on the lot documents and the loser retries into a clean shortage 409 (46 tests, Firestore path fake-tested only). Nothing is deployed
+  yet; day 4 is deploy wiring, dry-run only.
   
 
 ## How the cases are built
