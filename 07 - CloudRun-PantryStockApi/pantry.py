@@ -32,6 +32,15 @@ across the whole basket: if any item cannot be covered in full,
 nothing is promised and every shortage is named, because a hamper
 packed without its rice is a problem discovered at the door, the
 same reasoning as the single-item rule on day 1.
+
+Day 3 makes allocation transactional (see main.py): every lot
+carries an internal ``stock_version``, bumped inside the same
+transaction whenever an allocation touching that lot is created,
+cancelled or collected, or the lot is written off. The version is
+never shown and never used to compute quantity -- remaining stays
+derived -- it exists only so two desks racing for the same lot
+both write that lot document, which is what makes Firestore abort
+and retry one of them instead of letting both promise the food.
 """
 
 from __future__ import annotations
@@ -155,10 +164,26 @@ def build_lot(fields: dict, now: datetime) -> dict:
     return {
         "id": f"{_slug(fields['item'])}-{_short_hash(fields['reference'].lower())}",
         **fields,
+        # Internal contention anchor for day-3 transactions (see
+        # bump_stock_version); stripped from every lot view.
+        "stock_version": 0,
         "written_off_at": None,
         "write_off_reason": "",
         "created_at": now.isoformat(),
     }
+
+
+def bump_stock_version(lot: dict) -> dict:
+    """Copy of the lot doc with stock_version incremented.
+
+    Lots stored before day 3 have no stock_version; they read as
+    version 0, so the first transactional change writes 1 and no
+    migration is needed.
+    """
+    version = lot.get("stock_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        version = 0
+    return {**lot, "stock_version": version + 1}
 
 
 def lot_matches(existing: dict, fields: dict) -> bool:
@@ -328,7 +353,9 @@ def lot_view(lot: dict, allocations: list[dict], today: date) -> dict:
     else:
         status = "available"
     return {
-        **lot,
+        # stock_version is an internal transaction anchor, not
+        # something a volunteer should ever see or rely on.
+        **{k: v for k, v in lot.items() if k != "stock_version"},
         "allocated_quantity": allocated,
         "remaining_quantity": remaining,
         "written_off_quantity": remaining if written_off else 0,
